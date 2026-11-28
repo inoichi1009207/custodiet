@@ -121,6 +121,8 @@ export function parseArgs(argv) {
       case "--resume": out.resume = next(); break;
       case "--poll": out.poll = next(); break;
       case "--with-repo-brief": out.withRepoBrief = true; break;
+      // 批 313:显式给闸引擎指纹(规则 P 的跨模型格按它认;缺省在 --cwd 那棵树里现算)
+      case "--fp": { const v = next(); if (!/^[0-9a-f]{16}$/i.test(v)) { const err = new Error(`--fp 要 16 位十六进制的闸引擎指纹(node --no-warnings scripts/lib/gate-review.mjs --gate-fp 打印的 GATE_FP=…),得到「${v}」`); err.exitCode = 1; throw err; } out.fp = v.toLowerCase(); break; }
       // 批 305:发车前查任务书(见下方 checkTaskbook)
       case "--fact-check": out.factCheck = true; break;
       case "--no-taskbook-check": out.noTaskbookCheck = true; break;
@@ -463,6 +465,24 @@ export function formatJobBlock(job, { kind = "launch", log } = {}) {
 export function formatDelimited(kind, id, text) {
   const s = String(text ?? "");
   return `CODEX_${kind}_BEGIN=${id}\n${s}${s.endsWith("\n") || !s ? "" : "\n"}CODEX_${kind}_END=${id}\n`;
+}
+
+/** 批 313:发起作业时给作业记录带上闸引擎指纹(规则 P 的跨模型格只认 `gateFp` == 现值的记录)。
+ *  显式 `--fp` 优先;否则在 cwd 所在的 git 顶层找 `scripts/lib/gate-review.mjs`(被审那个仓自己的指纹口径),跑它的 `--gate-fp --dir <cwd>`。
+ *  顶层取不到 / 那个仓没装闸 / 跑不出 ⇒ 不带(返回 {}):不影响发车。`gateTop` = 那个顶层(P 认本仓归属用,不再从 cwd 往上猜)。
+ *  run 可注入(自测)。 */
+export function launchGateFp(cwd, explicit, run = (cmd, args) => spawnSync(cmd, args, { encoding: "utf8", windowsHide: true, timeout: 20000 })) {
+  let top = null;
+  try { const r = run("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--show-toplevel"], {}); if (r && r.status === 0) top = String(r.stdout || "").trim() || null; } catch { top = null; }
+  if (explicit) return { gateFp: String(explicit).toLowerCase(), ...(top ? { gateTop: top } : {}), gateFpHow: "flag" };
+  if (!top) return {};
+  const tool = path.join(top, "scripts", "lib", "gate-review.mjs");
+  if (!fs.existsSync(tool)) return {};
+  try {
+    const r = run(process.execPath, ["--no-warnings", tool, "--gate-fp", "--dir", cwd], {});
+    const m = r && r.status === 0 ? /^GATE_FP=([0-9a-f]{16})\s*$/m.exec(String(r.stdout || "")) : null;
+    return m ? { gateFp: m[1], gateTop: top, gateFpHow: "computed" } : {};
+  } catch { return {}; }
 }
 
 export const POLL_EXPIRED_EXIT = 3;
@@ -877,6 +897,8 @@ const HELP = `codex-run.mjs — /codex 通用入口薄壳(沙箱缺省 read-only
   --wait-ms <n>          前台等待上限,缺省 120000;超期转后台并打印交接块。
                          与 --poll 同用:等到终态或超时再报(上限 600000);到期仍 running ⇒ 退出码 3
   --with-repo-brief      附仓库简报**指针**(不注全文)
+  --fp <指纹>            闸引擎指纹(规则 P 的跨模型格按它认);缺省在 --cwd 那棵树里用它的 scripts/lib/gate-review.mjs 现算,
+                         那棵树没装闸就不记
   --resume <thread>      续跑(不查任务书)
   --poll <job-id>        幂等只读查询:先 CODEX_JOB/CODEX_STATE 机器块,done 时结果件全文夹在
                          CODEX_BODY_BEGIN/END=<id> 之间、failed 时日志尾部夹在 CODEX_FAIL_BEGIN/END=<id> 之间,
@@ -979,6 +1001,8 @@ async function main() {
     timeoutMs: opts.timeoutMs, codexVersion: codexVersion(),
     // 批 305:任务书检查结果只留在作业台账(taskbookCheck / taskbookFailed;结果件头部不变,见 resultHeader);--resume 不记
     ...taskbookLedger(tbMode, tbRes),
+    // 批 313:闸引擎指纹(规则 P 的跨模型格按它认;见 launchGateFp)
+    ...launchGateFp(cwd, opts.fp),
   });
 
   // worker 起成 detached:父进程退出不带走它,这样「转后台」才真的成立。

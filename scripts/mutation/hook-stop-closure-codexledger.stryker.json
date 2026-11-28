@@ -8,7 +8,7 @@
   "_disableTypeChecks_why": "首跑(2026-10-10)未设此项:Stryker 在 inPlace 模式下给仓内 175 个 js/ts 文件头插了 `// @ts-nocheck`(跑完从备份还原)。本仓是纯 .mjs、无类型检查,设 false 让它只碰被变异的那一个文件。",
   "disableTypeChecks": false,
   "inPlace": true,
-  "mutate": ["scripts/hook-stop-closure.mjs:831-1163"],
+  "mutate": ["scripts/hook-stop-closure.mjs:1155-1522"],
   "concurrency": 8,
   "timeoutMS": 30000,
   "reporters": ["clear-text", "progress", "json"],

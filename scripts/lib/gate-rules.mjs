@@ -1,5 +1,5 @@
 import { CARRIER_SURFACE, isDeliverable, contentWriteRe, quotedContentWritePathRe, normPath, isCarrierPath, NON_CARRIER_AREA } from "./gate-carriers.mjs";
-import { classifyDiffTier, coversWrites } from "./gate-difftier.mjs";
+import { ENGINE_REL as GR_ENGINE_REL, ENGINE_PATHSPECS as GR_ENGINE_PATHSPECS, changedFiles, FP_CMD } from "./gate-review.mjs";   // 批 313:P 的指纹与到场记录
 // gate-rules.mjs —— 声明式规则集(迁移中)
 //
 // 迁移纪律(2026-08-19 立,当日两次改坏文件的直接教训):
@@ -14,7 +14,6 @@ import { classifyDiffTier, coversWrites } from "./gate-difftier.mjs";
 import { quoteUntrusted, gitArgs, isCommitSeg } from "./gate-ctx.mjs";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
-import { gitSegWhy } from "./gate-touch.mjs";   // 批 279「修闸 tag」:合并类 git 判据唯一实现(hook 侧记账与 P 侧兜底同用)
 
 /** 那个件在本仓在不在?**消息里凡是让人去跑某个脚本的,都要先问这一句。**
  *
@@ -2722,66 +2721,28 @@ const RULE_U = {
 };
 
 // ===== RULE_P BEGIN =====
-// ⚠️ **这一行 import 必须一起进**(gate-rules.mjs 现有的 import 里没有 `CARRIER_SURFACE`,
-//   只有 412 行的 `CREATION_SURFACE`)。ESM 的 import 声明会被提升,放在文件任意顶层位置都合法;
-//   与 412 行那条从同一模块导入不同的名字,不构成重复绑定。
-//   `stripQuoted` / `segments` 已由 413 行导入,本条不重复导。
-// [hoisted] import { CARRIER_SURFACE } from "./gate-carriers.mjs";
-
-// ── P(**阻断**):承重面批次三通道未跑够 ─────────────────────────────────────
+// ── P(只提示;拒绝在 `batch-goal --clear / --dry-check`):改了闸引擎文件的批,红队猎手 / 误拦猎手 / 跨模型三方要在**现值指纹**上都审过 ──
 //
-// 从 `hook-stop-closure.mjs` 的内联块搬进引擎。搬的动机是**结构性的**,不是整洁:
-//   INV-1..4 只对 `RULES` 数组里的规则生效,而 P 在数组外 ⇒
-//   「阻断项不得只挂 kind:"text" 豁免」这条不变量**从来没管过 P**。
-//   实测后果(2026-08-20):P 的纯文本豁免 `/配额耗尽|站点不可达|通道不可用/.test(text)`
-//   一句话一次关掉三条通道,连**引用 P 自己的报错**都能关掉它(回声族)——
-//   因为 P 的 message 正文里就写着「通道不可用」四个字。
-//
-// 本次搬迁只做两件事,**不动判据语义**(阈值 REARM_EVERY、窗口起点、需跑几遍照旧):
-//   ① 计数面从「窗口 JSON 拉平成字符串」收到**结构化动作面**(ctx.actions / window().actions);
-//   ② 豁免从文本面改成 `kind:"action"`,且**只认真实失败痕迹**:
-//      必须存在一次**真的通道调用**,且**那一次调用的入参**里留着限流/配额/429/DNS 痕迹。
-//      拿不到动作证据 ⇒ 不豁免(fail-closed)。
-//
-// ── 为什么「只收窄输入面」还不够,必须再收一层 ──────────────────────────────
-// 旧式 `JSON.stringify(input)` 匹配 `codex-run.mjs`:全语料 **306 次通道①命中里只有 16 次是真调用**,
-//   290 条(94.8%)是 `head -60 …codex-run.mjs`、`grep -n usage …codex-run.mjs`、
-//   `Read {"file_path": "…codex-run.mjs"}` —— **只是读了一眼那个脚本**。
-//   这些全在**工具入参**上,所以「换成结构化 ctx」并不能消灭它们。
-//   故本条再收一层:**只认工具名 + 命令的参数面段首**。
-//     · `codex` 那条:工具名含 codex(MCP 通路),或 **codex-run 自己写的作业记录**(批 297 起,D203;
-//       判据见 `_p.codexJobHits` 头注)。原「段首 node + codex-run.mjs 当脚本参数」的命令解析已撤:
-//       命令文本只作触发、不作证据(闸规矩第一节 2 条),形状表补了三轮补不完。
-//     · 子代理那条:直接读 Agent/Task 动作的 `subagent_type` 入参(258 起 ctx 不再有 `agents` 字段),要求 `grill:` / `_` 前缀。
-//     · 联网那条:只认工具名 `WebSearch|WebFetch`。
-//
-// ── 承重面判据 ─────────────────────────────────────────────────────────────
-// ⚠️ 2026-10-10(红队 a27628dd)起以 **git 事实**为主(`ctx.headFacts`,见 `_p` 里「触发面」那段头注);
-//   本段描述的命令语法证据降为**回退面**(git 事实取不到时)与「别的 checkout」补充面。
-// 旧式 `/git\s+commit/.test(toolRawText(turn)) && CARRIER_SURFACE.test(toolRawText(turn))`
-//   扫的是**含工具输出**的裸文本 ⇒ 读到一份提到 `git commit` 与某承重路径的文档就触发。
-// 新式两条证据,任一成立:
-//   ① 本轮**真提交过**(`ctx.didCommit()`,gate-ctx 已排除 `echo git commit` / `--dry-run`)
-//      且本轮 `Write/Edit` 的 file_path 里有承重件;
-//   ② 某条 Bash 命令里既有真 commit 段,又有 `git add|commit` 段在**参数面**上带承重路径。
-// CEILING(已实测并接受):`git commit -m "改了 docs/laws/collab.md"` —— 承重路径**只在引号里**
-//   ⇒ 本条不算它是承重提交。这是 `stripQuoted` 的直接代价,方向是漏触发。
-//   常态形态(同轮 Edit 承重件 → `git add -A && git commit`)由证据①接住,所以实际漏面很窄。
-//   旧实现在这一点上更宽,代价是引用一句提交信息就能触发。**两害相权取漏触发**——
-//   P 是阻断项,误触发的代价是每次都得手工放行,那正是「闸太吵会被绕过」的来路。
-//
-// ── 窗口 ───────────────────────────────────────────────────────────────────
-// 旧实现的窗口是 `entries.slice(winStart)`,**含本轮**;引擎侧 `ctx.window()` 只有本轮之前。
-//   故取值域 = **窗口 ∪ 本轮**,与旧实现同构。
-//   `window()` 为 null(夹具/验收台不给 priorEntries)⇒ 值域退化成本轮 ⇒ 通道计数只会更少、
-//   承重提交数只会更小(而 needRuns 有下限 1)⇒ **只会更严**,方向是 fail-closed,
-//   与 registry 的 UNKNOWN 纪律同向。故不声明 `requires`(`window` 恒是函数,声明了也永不触发)。
-//
-// CEILING(照旧,搬迁不改):只证「该通道被调用过几次」,不证调用得对、不证结论被采纳;
-//   只数承重面提交次数,不看每次改了多少、是否同一文件反复改。
-// CEILING(引擎侧,搬迁时才看清):`kind:"action"` 豁免拿到的 ctx 被剥掉了 `text`,
-//   但 `window()` 是同一个闭包,**window 那一层的 text 没有被剥**。本条的豁免因此
-//   刻意只碰 `.actions`,一个字的文本面都不读——这条纪律靠注释与用例守着,不靠引擎。
+// 批 313 重写(用户 2026-11-28「那就按甲来」)。改前的 P 在收尾钩子里**事后从转录重建**「谁、什么时候、对着哪些改动审过」:
+//   按会话分账、下界锚、宽限(每 10 次承重提交武装一次)、git 事实范围(.p-head 基点、聚合项、hunted 认账)、修闸 tag、
+//   命令语法回退面、提交落在别处……批 309 把它挪进关账命令时,三种推法各有看不见的角落(子代理写的、merge / cherry-pick 带进来的、
+//   先改后开批的、换了会话的),两轮审查 15 条按止损停下。现在不猜:
+//     · 指纹 = 一棵工作树里全部闸引擎文件的 git blob 号整体再哈希(`lib/gate-review.mjs`;同内容同值,换行设置 / 提交与否不影响);
+//     · 到场记录 = 审查到场时记一行、绑当时派单里写的指纹(主检出的 `.claude/.review-ledger.jsonl`;两只猎手与跨模型替补由收尾钩子
+//       记,见 hook-stop-closure 的 recordReviewArrivals;跨模型由 codex-run 把指纹写进自己的作业记录 `gateFp`);
+//     · 判定 = 现值指纹不在「已认可的指纹」(历次成功关账记下的基线)里 ⇒ 三格都要有指纹 == 现值的记录。
+//   欠不欠审**只有这一份判定**(`_p.reviewVerdict`):收尾钩子拿工作树现状的指纹算、只提示;关账拿 HEAD 的指纹算、缺了拒。
+//   审完又改 ⇒ 指纹变 ⇒ 旧记录自然不算;子代理改的、合并带进来的、先改后开批的,只要 HEAD 内容变了就管得到——不再问是谁、在哪一轮。
+// 删掉的(走不到了):三通道宽限与按会话分账(tally / needRuns / rearm / pLedger / settleP)、git 事实范围(headFacts / readHeadFacts /
+//   .p-head / huntedShas / engineAnchorAt)、修闸 tag(selfTouched,连同只为它存在的 PF)、命令语法回退面(triggered / engineBySyntax /
+//   commitOutsideRoot / commitsElsewhere 等)、按 diff 分档(tierFilter)、作业记录的时间窗(codexSince / jobInWindow / jobBeforeUpper)、
+//   状态迁移才阻断(transition)。法典类承重面(规矩文件)的三通道要求随宽限一起没了:P 现在只管闸引擎面。
+// 留下的:认猎手调用与绑定(hunterBound / isBoundHunter / isBoundFalseBlockHunter / fbBases / fbBaseOk)、作业记录合格的几条腿
+//   (本仓归属 / 有会话 / 终态成功 / 有结果 / 不是替身);别的规则与工具还在用的命令语法零件(walk / resolve / cdOf / scope /
+//   isCarrierCommitCmd)与闸引擎口径(ENGINE_REL / ENGINE_PATHSPECS / ENGINE_PATH_RE / GATE_ENGINE / isEnginePath / startGateHit)。
+// 「外部先例」(取页动作)和内容无关、绑不了指纹:只在这里提示,不进关账。
+// CEILING:只证「派过、回件到了」,不证审得对、结论被采纳(与改前同);指纹写在派单里,派单写错指纹(抄成别的树的)⇒ 那一行绑的是别的内容,
+//   对现值不算(误拦侧,补法是续派时写对);到场记录在 gitignore 面,能写盘的人可伪造(故意伪造族,ADR 0009 不计)。
 /** P 的变异工具:临时把 `_p` 里的若干零件换成 `patch[k](原件)` 的返回值,跑原 detect,跑完还原。
  *  拧的是**判据内部**的零件(codex 060:不许换成恒真/恒假的外壳)。 */
 const swapP = (patch) => (r) => ({ ...r, detect: (ctx) => {
@@ -2790,104 +2751,25 @@ const swapP = (patch) => (r) => ({ ...r, detect: (ctx) => {
   try { return r.detect(ctx); } finally { Object.assign(H, save); }
 } });
 
-// 批 297(D203)夹具零件:一条合格的 codex-run 作业记录(startedAt 晚于本轮时刻 P_T0 五秒 ⇒ 落在窗口里),
-//   `pOnlyCodex` = 只缺跨模型那一格的底座(非闸引擎承重提交=法典;独立视角 grill、外部先例 web 都在),单变量对照用。
-const P_T0 = "2026-11-07T08:00:00Z";
-//   r2:记录带 endedAt / resultAt(终态与写过结果件)、top(cwd 所在 git 顶层,取数方算);pJobs 带 upper(Stop 此刻)。
-const pJob = (o = {}) => ({ id: "J297", state: "done", startedAt: "2026-11-07T08:00:05Z", endedAt: "2026-11-07T08:05:00Z", resultAt: "2026-11-07T08:04:59Z",
-  cwd: "/repo", top: "/repo", threadId: "019a5f2e-thread", exitCode: 0, ...o });
-const pJobs = (...jobs) => ({ root: "/repo", upper: "2026-11-07T09:00:00Z", jobs });
-const pOnlyCodex = (name, o = {}) => ({ name, text: "法典改完并提交。", at: P_T0, agent: "grill:testing", web: "先例", ...o,
-  bash: [...(o.bash || []), "git add -A docs/laws/collab.md && git commit -m x"] });
-// 批 308 S1b:P 只在状态迁移那一轮阻断 ⇒ 断言阻断级(expectBlock)的 P 夹具都放在迁移轮里(本轮再跑一次 `git push`),
-//   测的仍是「硬缺口阻断 / 软缺口(通道不可用)只提示」那条区分;非迁移轮只提示另有夹具钉着。
-const pAtPush = (c) => ({ ...c, bash: [...(c.bash || []), "git push"] });
+// 夹具零件:现值指纹、基线指纹、一条合格的 codex 作业记录、事实骨架(三格齐、联网也跑过 = 放行的底座;各用例只改一处)
+const P_FP = "a1b2c3d4e5f60718", P_OLD = "0f0e0d0c0b0a0908";
+const P_FILES = { "scripts/lib/gate-rules.mjs": "1".repeat(40) }, P_OLDFILES = { "scripts/lib/gate-rules.mjs": "2".repeat(40) };
+const pJob = (o = {}) => ({ id: "J313", state: "done", exitCode: 0, threadId: "019a5f2e-thread", resultAt: 1764300000000, top: "/repo", gateFp: P_FP, ...o });
+const pRow = (cell, o = {}) => ({ kind: "review", cell, fp: P_FP, at: "2026-11-28T08:00:00Z", origin: { tool: `toolu_${cell}` }, ...o });
+const pFacts = (o = {}) => ({ mode: "worktree", current: { fp: P_FP, files: P_FILES }, accepted: [P_OLD], lastBaseline: { fp: P_OLD, files: P_OLDFILES, at: 1764290000000 },
+  rows: [pRow("bypass"), pRow("falseblock")], jobs: { root: "/repo", list: [pJob()] }, since: 1764290000000, vendored: false, ...o });
+const pCase = (name, o = {}, f = {}) => ({ name, text: "改了闸。", web: "同类做法", ...o, reviewFacts: pFacts(f) });
+const P_BYPASS = (prompt) => ({ type: "_gate-bypass-hunter", prompt });
+const P_FB = (prompt) => ({ type: "_gate-false-block-hunter", prompt });
 
 const RULE_P = {
   id: "P",
-  // 用户常设授权:「新增阻断项一律授权自动化」。批 297 r2(误拦猎手 FB-1):条件阻断——命中里只剩「跨模型格通道不可用」(soft)时
-  //   降为提示(收尾报告须登记欠账),其余照旧阻断。判据与 detect 同一份;自己抛错 ⇒ 引擎按阻断算(isBlocking)。
-  //   用 `this.detect`:变异副本(`{...r, detect}`)的阻断级跟着它自己的 detect 走(isBlocking 以 `r.blocking(ctx)` 方法调用)。
-  // 批 308 S1b(闸规矩第一节第 1 条「拒绝放在状态迁移那一步」、第三节「复核在合并这一步之前做完,不是每次提交都做」):
-  //   欠审照旧算(判据、分账、宽限一概不动),只改**什么时候阻断**——本轮做了状态迁移动作(`_p.transition`:关账 / 推送 / 合并)
-  //   才阻断,其余回合降为提示(走提示去重,同一欠审状态只提示一次)。原先每个改闸提交之后的每一轮收尾都阻断,直到猎手跑齐。
-  blocking(ctx) {
-    const hard = (this && typeof this.detect === "function" ? this.detect : RULE_P.detect)(ctx).some((h) => !h.soft);
-    if (!hard) return false;
-    const H = (this && this._p) || RULE_P._p;
-    return H.transition(ctx);
-  },
+  // 批 313:收尾钩子里**永不阻断**——拒绝挪到关账(batch-goal --clear / --dry-check,拒因 review-missing),这里只提示一次(去重按 noticeKey)。
+  blocking: false,
   law: "docs/gate/AGENTS.md#三、怎么改闸",
 
-  /** 判据零件。挂在规则对象上而不是模块作用域,是为了让 `mutations` 的
-   *  `apply: (r) => ({...r, detect})` 能复用同一批零件——变异要拧的是**判据内部**,
-   *  不是把整条判据换成一个恒真/恒假的壳(那种变异构造性恒真,已被 codex 060 判死)。 */
+  /** 判据零件。挂在规则对象上而不是模块作用域,是为了让 `mutations` 的 swapP 能拧**判据内部**。 */
   _p: {
-    /** 批 308 S1b:本轮做没做状态迁移动作——`batch-goal … --clear`(ranClear,执行口径)、`git push`(不含 --dry-run / -n)、
-     *  `git merge`(不含 --abort / --quit)、`gh pr merge`。git 段的解析复用 gate-ctx 的 gitArgs(与提交判定同一份);
-     *  gh 只认段首(跳过 VAR= 前缀)三词 `gh pr merge`。
-     *  天花板:`git merge` 合进的是不是默认分支判不出,一律算(多拦一侧;本仓合并走 gh pr merge);
-     *  藏在 `bash -c` / 子 shell 里的推送认不出 ⇒ 那一轮只提示(漏拦一侧,下一次迁移动作照拦)。判不了(抛错)⇒ 算迁移(阻断,同改前)。 */
-    transition(ctx) {
-      try {
-        if (ranClear(ctx)) return true;
-        const cmds = ctx.bashCmds || [];
-        for (let ci = 0; ci < cmds.length; ci++) {
-          for (const seg of segments(cmds[ci], ctx.bashDialects?.[ci] === "ps")) {
-            const g = gitArgs(seg);
-            if (g && g.sub === "push" && !g.args.some((a) => a === "--dry-run" || a === "-n")) return true;
-            if (g && g.sub === "merge" && !g.args.some((a) => a === "--abort" || a === "--quit")) return true;
-            const t = String(seg).trim().split(/\s+/).filter(Boolean);
-            let i = 0;
-            while (i < t.length && /^\w+=/.test(t[i])) i++;
-            if (/^gh(\.exe)?$/i.test(t[i] || "") && t[i + 1] === "pr" && t[i + 2] === "merge") return true;
-          }
-        }
-        return false;
-      } catch { return true; }
-    },
-    GIT: /^(\w+=\S+\s+)*git\b/,
-    // (批 297:原 `NODE_CODEX` / `CODEX_ARG` 两条命令形状正则随「跨模型格改认作业记录」删除,见 `codexJobHits` 头注。)
-    /** 真实失败痕迹。**只在通道调用自己的入参上**看,不在别处看(见 exempts 头注)。 */
-    FAIL_MARK: /rate.?limit|quota|\b429\b|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNRESET|配额(已)?耗尽|限流/i,
-
-    // 2026-11-08 用户签「那就10吧」(ADR 0041,300-D1):阈值 5 → 10;D11(闸引擎两猎手)不受影响
-    rearm() { return Number(process.env.STOP_CLOSURE_P_REARM || 10) || 10; },
-
-    /** 切段 + 只留参数面。引号里的东西一律不算参数(gate-cmd 的唯一实现)。 */
-    segs(cmd) { return segments(cmd).map(stripQuoted); },
-
-    // ══ 触发面(红队 a27628dd 轮重写:git 事实为主,命令语法为回退与补充)════════════════════
-    //   动机:「本轮有没有承重提交 / 带没带进闸引擎改动」原来**从命令语法逐个补洞**——merge/cherry-pick 合回、
-    //   bashWriteTargets 不认的写法(scratchpad 脚本、node -e 变量路径、perl -pi、git apply、checkout br -- f)、
-    //   `cd docs/laws && sed -i … collab.md`、提交信息含 --dry-run、写入滑出 400 条窗口——红队一次给出七族,
-    //   3f5aa7b 已是第 N 次补洞。这一族靠枚举收不完。
-    //   现以 **git 事实**为准:hook 记下本会话上次 P 结清时的 HEAD(`.claude/.p-head/<会话>.json`,读写在 hook 侧),
-    //   Stop 时取 `基点..HEAD` 首父链上被带进的提交及各自对第一父的改动文件(merge 同理)⇒ `ctx.headFacts()`,
-    //   再按 CARRIER_SURFACE / ENGINE_REL / NON_CARRIER_AREA 归类。改文件用什么写法、在哪一轮写、谁写的(子代理/worktree),
-    //   一概不问——问的是「本仓 HEAD 上落了什么」。
-    //   失效条件(任一 ⇒ 事实为 null ⇒ 回退下面的命令语法判据,fail-closed,不静默放行):
-    //     无会话 id、基点文件缺且 reflog 查不到会话开始时的 HEAD(含 reflog 被截断、起点晚于会话开始,a2a9f58b BP-2)、
-    //     git 失败/超时。
-    //   基点之后首父链提交 > 60 条(readHeadFacts 的 CAP)**不再是失效条件**(红队 a9af71da BP-1:原返回 null ⇒ 基点永不推进 ⇒
-    //     本会话此后恒回退语法面,merge 合回的闸改动看不见):hook 把整段当一笔聚合提交(`aggregated:true`、`count`、改动=范围净差),
-    //     计账按 `count`(`tally`),P 结清即推进基点。基点文件缺且 reflog 取不到时,退用当前批的 baseCommit(须是 HEAD 祖先)。
-    //   取不到时 hook **不推进基点**(a2a9f58b BP-2):否则回退面沉默的那一轮会把之前欠的范围吃掉。
-    //   已知天花板:同一 checkout 里**别的会话**的提交也会算进本会话范围(宪法要求并行写各开 worktree,故按违规处理);
-    //   基点不是 HEAD 祖先(amend/reset/换分支)时取 merge-base..HEAD 的首父链提交,各自改动只留「基点与 HEAD 之间真有差」的路径
-    //   (a2a9f58b BP-9:reset 撤掉的承重改动不再算成本次改动;只改信息的 amend ⇒ 无改动);红队切点至少取基点自身那条链上
-    //   最后一次闸改动的时刻(BP-3:不因 merge-base 更早而放宽)。
-    //   命令语法判据只在三处还活着:① git 事实取不到时的回退;② git 事实看不见的**别的 checkout** 的提交(他仓宪法照样算);
-    //   ③ 本轮有提交命令、而本仓范围里没有本轮的提交 ⇒ 提交落在别处(同一调用内先 `cd` 到他仓、后续用相对路径,a2a9f58b BP-4),
-    //     此时按**本轮**的命令语法判(只看本轮,不看窗口:窗口里早已提交过的承重写入不得被一次空提交重新翻出来)。
-    //     「落在别处」须有正向证据(红队 a9af71da BP-5),且**只认同一次调用内**的证据(跨调用 cwd 跟踪 2026-10-11 删除,
-    //     理由与让出面见 commitOutsideRoot 头注):该调用内提交前 cwd 已在本仓根外,或提交段带 `git -C <根外>` / git-dir / work-tree 根外;
-    //     没有 ⇒ 视为本仓提交失败(未暂存 / pre-commit 失败 / 权限被拒),不计。
-    //     同调用内去向解不出(UNK_PARSE:变量、命令替换、`~user` 等)⇒ 按 0aa11fd 之前语义算别处;
-    //     同调用内的 cd **一律按生效**(不读结果正文、不看磁盘;cd 真失败 ⇒ 让出面,详 commitOutsideRoot 头注)。
-    //   计数(a2a9f58b BP-1):宽限账与 detect 同取 `tally`——git 事实在 ⇒ 范围内带承重改动、且账上没记过 sha 的提交数;
-    //     取不到 ⇒ 命令语法。原来计数仍是命令语法:`git add -A` / `commit -am` / merge 合回计 0 ⇒ 宽限账永不涨。
-
     /** 本仓闸引擎(仓相对路径,锚定)。git 事实只用它;外发暂存树(clipboard/,gitignore)与 worktree 本就不在 diff 里。 */
     // 批 260(D160⑥):写入效果分析器(I / J / G / L 的判据实现)、自签误报盲审、解析依赖清单也是闸引擎——
     //   原先不在里面,改它们不被 P / start-gate 当成改闸引擎(收口轮红队 BP-16)
@@ -2896,14 +2778,9 @@ const RULE_P = {
     // 批 276b(红队 BP-7):远端守卫的另两件——装 git 钩子的 `scripts/install-git-hooks.mjs` 与钩子本体 `scripts/git-hooks/*.mjs`——同样纳入
     // 2026-11-08 P0 退回收口(红队 p0-close BP-1/BP-2;codex p0-close r2 ②:66ed078 只扩了 GATE_ENGINE 一处,这四处没跟上 ⇒ 补齐):
     //   新拒绝点所在的 hook-start-gate / batch-goal / verify-laws / codex-run 与 lib 下 write-checks / write-state / debt-schema / obligations / install-config
-    ENGINE_REL: /^scripts\/(?:hook-stop-closure|hook-guard|fp-audit|gate-replay|hook-remote-check|install-git-hooks|hook-start-gate|batch-goal|verify-laws|codex-run)\.mjs$|^scripts\/git-hooks\/[^/]*\.mjs$|^scripts\/lib\/(?:gate-[\w-]+|write-effects|write-checks|write-state|debt-schema|obligations|install-config)\.mjs$|^scripts\/gate-deps\/package(?:-lock)?\.json$/i,
-    /** 与 ENGINE_REL 同一口径的 git pathspec(hook 取「上一次带闸改动的提交」时用;改一处必改另一处,自测钉着)。 */
-    ENGINE_PATHSPECS: ["scripts/hook-stop-closure.mjs", "scripts/hook-guard.mjs", "scripts/fp-audit.mjs", "scripts/gate-replay.mjs", "scripts/hook-remote-check.mjs", "scripts/install-git-hooks.mjs", ":(glob)scripts/git-hooks/*.mjs", ":(glob)scripts/lib/gate-*.mjs",
-      "scripts/lib/write-effects.mjs", "scripts/gate-deps/package.json", "scripts/gate-deps/package-lock.json",
-      "scripts/hook-start-gate.mjs", "scripts/batch-goal.mjs", "scripts/verify-laws.mjs", "scripts/codex-run.mjs",
-      "scripts/lib/write-checks.mjs", "scripts/lib/write-state.mjs", "scripts/lib/debt-schema.mjs", "scripts/lib/obligations.mjs", "scripts/lib/install-config.mjs"],
-    /** 聚合项(readHeadFacts 范围超 CAP=60)缺 `count` 时的计数下限 = CAP+1(范围至少这么多笔)。 */
-    AGG_MIN: 61,
+    ENGINE_REL: GR_ENGINE_REL,   // 批 313:定义挪到 lib/gate-review.mjs(指纹与 P 同一个正则对象)
+    /** 与 ENGINE_REL 同一口径的 git pathspec(改一处必改另一处,自测钉着;定义同在 lib/gate-review.mjs)。 */
+    ENGINE_PATHSPECS: GR_ENGINE_PATHSPECS,
     /** 语法回退面的闸引擎路径:锚定文件名结尾,裸名只在路径**开头**认(`cd scripts/lib` 之后的相对形)。
      *  派出方裁定(a27628dd):`clipboard/oss/public-repo/**` 与 `.claude/worktrees/**` 下的闸副本不算本仓闸引擎。 */
     // 批 260(红队 a700dedc (b)-10):第四处口径——git 事实取不到时的回退面,与 ENGINE_REL 同步纳入 D160⑥ 的三类文件
@@ -2930,54 +2807,7 @@ const RULE_P = {
      *  化相对形后仍落在 `.claude/worktrees/` 下)也不再在开工面拦——与 P 同口径,收尾面照旧按 P 判。 */
     startGateHit(target, root) { return !!target && RULE_P._p.isEnginePath(String(target), root || null); },
 
-    /** git 事实;null = 取不到或没接(⇒ 回退语法判据)。 */
-    facts(ctx) {
-      if (!ctx || typeof ctx.headFacts !== "function") return null;
-      try { return ctx.headFacts() || null; } catch { return null; }
-    },
-    touches(c, pred) { return (c.files || []).some((f) => pred(normPath(f.path)) || (!!f.oldPath && pred(normPath(f.oldPath)))); },
-    gitCarrierCommits(f) {
-      const H = RULE_P._p;
-      return f.commits.filter((c) => H.touches(c, (p) => isCarrierPath(CARRIER_SURFACE, p) || H.ENGINE_REL.test(p)));
-    },
-    // 批 266:`vendoredEngine` = hook 侧核过该提交里的闸引擎文件与安装清单(.claude/custodiet-manifest.json)逐个一致——
-    //   原样装入 / 升级的发布件,不是本仓改闸 ⇒ 不进 D11 的红队要求(用户 10-19:「红队要么设置成可选,要么就把红队体系完善了」;
-    //   新仓装闸那次提交必撞 D11,而审原样拷入的发布件没有意义)。内容有一处不一致、删除或改名 ⇒ 照旧要红队。
-    gitEngineCommits(f) { const H = RULE_P._p; return f.commits.filter((c) => !c.vendoredEngine && H.touches(c, (p) => H.ENGINE_REL.test(p))); },
-    // 批 278(D173③ / 误拦猎手 某会话 FB-1):P 按仓计账,别的会话已审过的改闸提交落进本会话范围也要本会话再起两个猎手
-    //   (某会话 → 某会话 → 某会话 三次同形)。修法 = 按 sha 认账:某会话 P 在闸引擎面结清时,把两猎手覆盖到的改闸提交
-    //   记进共用 P 账的 `hunted`(`huntedShas`),别的会话的 D11 判定不再算这些提交。**不按作者 / 会话排除**——那会给合并别人
-    //   闸改动的会话开出漏放口;认的是「这笔提交有过两猎手」这件事本身。聚合项(范围超 CAP)不记、不认。
-    //   CEILING:`hunted` 在 gitignore 面,能写盘的人可预填(与 `shas` 同族,属故意伪造);「覆盖到」按时刻判,见 huntedShas。
-    gitEngineUnhunted(f, ctx) {
-      const H = RULE_P._p;
-      const hunted = new Set(((ctx && ctx.pLedger && ctx.pLedger.hunted) || []).map((s) => String(s).toLowerCase()));
-      return H.gitEngineCommits(f).filter((c) => c.aggregated || !c.sha || !hunted.has(String(c.sha).toLowerCase()));
-    },
-    /** 本次 Stop 时,哪些改闸提交算两猎手覆盖到了(hook 每次 live Stop 经 settleP 落账,不要求 P 无命中;纯函数)。
-     *  覆盖 = 两猎手都在 hunterPool 里,且该提交**不晚于两者中较早那次的最后一次派单**——误拦猎手的 `--base` 已校验早于
-     *  范围里第一笔改闸提交(fbBaseOk),派单晚于该提交 ⇒ 那次回放的范围含它。
-     *  红队 278 BP-1/BP-2 撤掉了「本会话提交命令后 300 秒内也算」那一支:它只比时刻、不比与猎手的先后,
-     *  「泛泛起一次猎手 → 再提交猎手没见过的改闸改动」或「上一批的陈旧猎手 + 本批新提交」都会被永久记账。
-     *  代价(残余,D173③):「红队 → 按回件修闸 → 提交」的修闸提交本会话照常抵账,但不记进 hunted,别的会话范围里仍要审它。
-     *  CEILING:提交时刻取 git committer date(可回填,属故意伪造);红队 prompt 只验绑定某个闸文件、不验哪笔提交(hunterBound 老口径);
-     *  账按 checkout 各存一份(.claude/ 在 gitignore 面)⇒ worktree 会话记的账主树读不到(误拦猎手 278 FB-4);两会话 Stop 并发读改写可丢账(FB-3,同 shas)。 */
-    huntedShas(ctx) {
-      const H = RULE_P._p, f = H.facts(ctx);
-      if (!f || !H.gateEngineTouched(ctx) || !H.hunterMet(ctx)) return [];
-      const pool = H.hunterPool(ctx);
-      const lastAt = (pred) => pool.reduce((m, a) => { let ok = false; try { ok = pred(a); } catch { ok = false; } return ok && Number.isFinite(a.at) ? Math.max(m, a.at) : m; }, -Infinity);
-      const cover = Math.min(lastAt(H.isBoundHunter), lastAt((a) => H.isBoundFalseBlockHunter(a, ctx)));
-      // 批 279 试过补「猎手 → 修 → 本会话提交」那一支(切点 + 提交命令后 300 秒 + 文件名在派单里出现),红队 279 打出 5 条漏放:
-      //   切点在本仓恒有限(BP-1)、派单里「别看 X」也算点名(BP-2,即 257 撤掉的 namedCover)、按时刻邻近认「本会话提交」
-      //   会吞别的会话 / 失败的提交(BP-3)、basename 撞名(BP-4)。278 + 279 两轮同一子系统连出新形态 ⇒ 停止出口①:退回本最简形,
-      //   「本会话提交」须按 sha 认(转录里拿不到提交命令产出的 sha),归设计复核(D173③)。
-      return H.gitEngineUnhunted(f, ctx)
-        .filter((c) => !c.aggregated && typeof c.sha === "string" && /^[0-9a-f]{40,64}$/i.test(c.sha) && Number.isFinite(c.at) && c.at <= cover)
-        .map((c) => c.sha.toLowerCase());
-    },
-
-    // ── 命令语法零件(回退与补充;唯一实现)──────────────────────────────────────
+    // ── 命令语法零件(K0 的 repoCommit、write-checks 的定位、迁移台的谓词还在用;唯一实现)──────────────────────────────────────
     stripHeredoc(cmd) { return String(cmd || "").replace(/<<-?\s*(['"]?)(\w+)\1[\s\S]*?^\s*\2\s*$/gm, " "); },
     /** 路径归一:分隔符、/d/ 形、`.` 与 `..` 段。 */
     resolve(cwd, p) {
@@ -3024,7 +2854,7 @@ const RULE_P = {
       }
       return out;
     },
-    /** cd 解析后的 Bash 写目标(写目标识别仍是 `bashWriteTargets` 唯一实现),过谓词。 */
+    /** cd 解析后的 Bash 写目标(写目标识别仍是 `bashWriteTargets` 唯一实现),过谓词。批 313 起 P 自己不用了,留给 gate-touch 的自测注入。 */
     writeTargets(cmd, pred, d) {
       const H = RULE_P._p, out = [];
       for (const { seg, cwd } of H.walk(cmd, d)) {
@@ -3056,110 +2886,8 @@ const RULE_P = {
       if (!H.hasCommit(cmd, d)) return false;
       return H.gitPathArgs(cmd, d).some((p) => H.isCarrierOrEngine(p));
     },
-    carrierCommitCount(c) {
-      if (!c || !Array.isArray(c.bashCmds)) return 0;
-      return c.bashCmds.filter((cmd, i) => RULE_P._p.isCarrierCommitCmd(cmd, c.bashDialects?.[i])).length;
-    },
-    /** 本轮(withWin 时 ∪ 窗口)的 [命令, 方言] 对:bashCmds 与 bashDialects 等长同序,拼接时同步拼(aaf414b6 BP-1)。 */
-    cmdPairs(ctx, withWin) {
-      const w = withWin ? RULE_P._p.win(ctx) : null;
-      const pairs = (c) => (c && Array.isArray(c.bashCmds) ? c.bashCmds.map((cmd, i) => [cmd, c.bashDialects?.[i]]) : []);
-      return [...pairs(ctx), ...pairs(w)];
-    },
 
-    /** 本次 Stop 新增的承重提交数(a2a9f58b BP-1;**hook 计账与 detect 的唯一取值**)。返回 `{ n, shas }`:
-     *  · 未触发 ⇒ 0;
-     *  · git 事实在 ⇒ 范围内带承重 / 闸引擎改动、且 `pLedger.shas` 里没有的提交数(P 欠着时基点不推进 ⇒ 同一批提交下次还在,
-     *    按 sha 去重,一笔只计一次),加上别处补充面(他仓 / 提交落在别处)的笔数;`shas` = 本次新计的提交,hook 落账;
-     *  · 取不到 ⇒ 命令语法(参数面承重提交数,触发了至少计 1——写在前几轮、本轮 `git add -A` 的形态参数面是 0)。
-     *  失效条件:git 事实为 null 的那几轮按语法计,之后事实恢复时同一批提交会按 sha 再计一次(只会多计,方向偏严)。 */
-    tally(ctx) {
-      const H = RULE_P._p;
-      if (!ctx || !H.triggered(ctx)) return { n: 0, shas: [] };
-      const f = H.facts(ctx);
-      if (!f) return { n: Math.max(H.carrierCommitCount(ctx), 1), shas: [] };
-      const seen = new Set(((ctx.pLedger && ctx.pLedger.shas) || []).map((s) => String(s).toLowerCase()));
-      const own = H.ownCommitFilter(ctx);
-      // 去重键(codex 257-p-agg-r1 断言 2 证伪「HEAD sha 去重」):聚合项代表「基点..HEAD」整段,只按 HEAD sha 去重时,
-      //   基点回退再前进到同一 HEAD,范围变大却被整项吞掉(61 笔历史实测最后一步计 0)。改按范围 `agg:<基点>..<HEAD>` 去重;
-      //   取不到基点 ⇒ 不去重(重计,偏严)。普通提交仍按自身 sha。
-      const key = (c) => (c.aggregated ? (f.base && c.sha ? `agg:${f.base}..${c.sha}`.toLowerCase() : null) : (c.sha ? String(c.sha).toLowerCase() : null));
-      // 批 284(交接单 20261028 第三条):只数本会话自己的提交(ownCommitFilter);别人的不计、也不记进 shas(留给它的主人计)
-      const fresh = H.gitCarrierCommits(f).filter(own).filter((c) => { const k = key(c); return !(k && seen.has(k)); });
-      const away = H.elsewhereHit(ctx, f) ? (H.commitsElsewhere(ctx, f) ? Math.max(H.carrierCommitCount(ctx), 1) : 1) : 0;
-      // 红队 a9af71da BP-1:聚合项(范围超 CAP,整段当一笔)带承重改动 ⇒ 按范围提交数 `count` 计(其中几笔带承重改动取不到,
-      //   按全数计);count 缺 ⇒ 61——是下界不是上界(实际 75 笔取不到总数时计 61),仍远超宽限门槛 5,方向上照拦。
-      //   去重按范围键(见上):同一段范围不重计;范围变了(HEAD 前移或基点变)⇒ 整段再计一次(偏严)。
-      const weight = (c) => (c.aggregated ? (Number.isInteger(c.count) && c.count > 0 ? c.count : H.AGG_MIN) : 1);
-      return { n: fresh.reduce((s, c) => s + weight(c), 0) + away, shas: fresh.map(key).filter((s) => typeof s === "string" && s) };
-    },
-
-    /** 批 284(交接单 20261028 第三条,某会话 实撞):三通道的承重提交计数按仓不按会话——范围里别的会话的提交
-     *  (共用 checkout 里落进本会话 HEAD 的)也算进本会话的配额:批 280 那次本会话只提交了 1 笔 docs-only,P 报「本批 5 次」。
-     *  修法 = 按时刻认领:本会话(窗口 ∪ 本轮)的提交类命令执行时刻附近落的提交才算本会话的——
-     *    · 产生提交的命令(git commit / merge / pull / revert / cherry-pick / 别名 / 包装,见下面 NO_COMMIT 反向表)⇒
-     *      提交时刻落在命令时刻 −120 秒 ~ +900 秒(合并类原「之前全部都算」一支已撤,误拦猎手 284 FB-1 / FB-2)。
-     *  返回谓词;动作全无时刻(夹具 / 回放)⇒ 恒真(旧判法)。聚合项、提交缺时刻 ⇒ 算(偏严)。解析失败的命令按提交命令算。
-     *  只影响三通道的计数(tally);D11 的改闸提交另由 selfTouched 判(批 279),不走这里。
-     *  代价(漏放方向,按用户「误拦比漏放贵」接受):子代理在自己 worktree 里的提交、脚本子进程里的提交认不出(合并类认领之前全部的那一支已撤,合回时也兜不住);
-     *  时刻窗口会把窗内落的别人提交一并认领(多计,偏严;codex 284-r1 断言 3);
-     *  别的仓里同一时刻的提交命令会把本仓别人的提交认领进来(多计,偏严)。 */
-    ownCommitFilter(ctx) {
-      const H = RULE_P._p, w = H.win(ctx);
-      const acts = [...((w && Array.isArray(w.actions)) ? w.actions : []), ...(Array.isArray(ctx.actions) ? ctx.actions : [])];
-      if (!acts.some((a) => a && Number.isFinite(a.at))) return () => true;
-      // 误拦猎手 284 FB-1 / FB-2:原把 merge / pull / cherry-pick / revert / am / rebase 当合并类、认领命令之前的**全部**提交 ⇒
-      //   revert / cherry-pick 自己一笔、空 pull、`merge --abort` 都把范围里别人更早的提交算给本会话(真阻断)。合并前的 HEAD 转录里拿不到,
-      //   分不清「这次合进来的」⇒ 撤掉这一支,所有产生提交的命令一律按时刻窗口认领。代价(漏放,接受):子代理在自己 worktree 里的提交合回时认不出
-      // 红队 284 BP-1:原来只认 `git commit` 一种写法,`bash -c "git commit"`、别名 `git ci`、PowerShell `& git commit`、带引号的 git.exe 全路径、
-      //   eval / xargs / `pnpm run commit` / codex 代跑都认不出 ⇒ 计 0。改成反向:git 段只有**确知不产生提交**的子命令(下表)才不算;
-      //   别名等未知子命令、`commit-tree` 算;解析不出 git 段而命令里出现 commit 字样(读 / 打印类段头除外)也算。多认的方向是多计(偏严)
-      const NO_COMMIT = /^(?:status|log|diff|show|fetch|push|add|remote|config|rev-parse|ls-files|ls-tree|grep|blame|describe|shortlog|reflog|cat-file|ls-remote|rev-list|merge-base|for-each-ref|symbolic-ref|check-ignore|check-attr|show-ref|name-rev|count-objects|help|version|worktree|branch|tag|restore|checkout|switch|stash|reset|clean|mv|rm|init|clone|gc|fsck)$/;
-      const READ_HEAD = /^(?:grep|rg|cat|echo|printf|sed|awk|head|tail|less|wc|Select-String|Get-Content|type|Write-Output|Write-Host)\b/i;
-      const marks = [];   // 本会话产生提交的命令时刻
-      for (const a of acts) {
-        if (!a || !Number.isFinite(a.at) || !/^(Bash|PowerShell)$/.test(String(a.name || ""))) continue;
-        const cmd = a.input && a.input.command;
-        if (typeof cmd !== "string" || !/git|commit/i.test(cmd)) continue;
-        const d = H.dOf(a);
-        let commit = false;
-        try {
-          if (H.hasCommit(cmd, d)) commit = true;
-          for (const { seg } of H.walk(cmd, d)) {
-            const s = String(seg).trim().replace(/^(?:\(\s*|\{\s+)+/, "").replace(/^(?:\w+=\S*\s+)+/, "");
-            const g = gitArgs(s);
-            if (g) { if (!NO_COMMIT.test(g.sub)) commit = true; }
-            else if (/\bcommit\b/i.test(s) && !READ_HEAD.test(s)) commit = true;   // 整词:`gh pr view --json mergeCommit` 不算(误拦猎手 284 终版 FB-1)
-          }
-        } catch { commit = true; }
-        // 红队 284 终版 BP-2 曾把后台命令窗口放到 6 小时;误拦猎手 284 终版 FB-1 证它把窗内别人的提交(并行 worktree 合回)又认领进来(真阻断)
-        //   ⇒ 284b 退回 900 秒。接受的漏放:后台跑超过 15 分钟才落的提交认不出
-        if (commit) marks.push([a.at, 900000]);
-      }
-      return (c) => {
-        if (!c || c.aggregated || !Number.isFinite(c.at)) return true;
-        // codex 284-r1 附 2:`pnpm test && git commit` 提交落在调用后 660 秒 ⇒ 原 600 秒上限漏计;放到 900 秒(前台命令上限 600 秒 + 余量)
-        return marks.some(([t, up]) => c.at >= t - 120000 && c.at <= t + up);
-      };
-    },
-
-    /** a2a9f58b BP-4:本轮有提交命令,而本仓范围里**没有本轮的提交** ⇒ 这些提交落在别处(同一调用内
-     *  `cd E:/elsewhere && … && git commit`;只认同一调用内证据,跨调用不跟踪,见 commitOutsideRoot 头注)。
-     *  「本轮的提交」= 提交时刻不早于本轮第一条提交命令的那一秒;时刻缺(夹具 / 本轮动作无时间戳)⇒ 范围里任一提交都算本轮的。
-     *  红队 a9af71da BP-5(误拦):原把「本仓范围里没有本轮提交」直接判成落在别处 ⇒ 本仓 `git commit` 因未暂存 / pre-commit 失败 /
-     *  权限被拒没落盘时也计 1 笔别处。现须**正向证据**(`commitOutsideRoot`):本轮某次提交执行时 cwd 在本仓根外
-     *  (同一调用内按序追踪 cd 类段,每次调用起点 = 本仓根),或提交段自带 `git -C <根外>`。没有 ⇒ 视为本仓提交失败,不计别处。 */
-    commitsElsewhere(ctx, f) {
-      const H = RULE_P._p;
-      const own = (Array.isArray(ctx.actions) ? ctx.actions : []).filter((a) => /^(Bash|PowerShell)$/.test(String((a && a.name) || ""))
-        && H.hasCommit(String((a.input && a.input.command) || ""), H.dOf(a)));
-      if (!own.length) return false;
-      const ats = own.map((a) => a.at).filter(Number.isFinite);
-      const start = ats.length ? Math.floor(Math.min(...ats) / 1000) * 1000 : null;
-      if (f.commits.some((c) => start === null || !Number.isFinite(c.at) || c.at >= start)) return false;
-      return H.commitOutsideRoot(ctx, f.root || ctx.hookCheckout || null);
-    },
-    /** cd 类段的去向(只给 `commitOutsideRoot` 的 cwd 追踪用)。bash `cd`/`pushd`/`chdir`,PowerShell `Set-Location`/`sl`/`Push-Location`
+    /** cd 类段的去向(K0 的 repoCommit 用;原给 P 的 commitOutsideRoot,批 313 随它删去)。bash `cd`/`pushd`/`chdir`,PowerShell `Set-Location`/`sl`/`Push-Location`
      *  (`-Path`/`-LiteralPath` 取值,其余 `-x` 选项跳过)。返回 null(不是 cd 段)/ {to:路径} / {home:剩余段} / {back:true}(`cd -`)/
      *  {pop:true}(popd / Pop-Location)/ {dyn:true}(变量、命令替换等解不出的目标)/ {stay:true}(PowerShell 无参)。 */
     //   红队 a07e98e9 BP-2:PowerShell 冒号形 `-Path:E:\x` / `-LiteralPath:X`(原当未知选项跳过 ⇒ 无参 ⇒ stay)、
@@ -3227,157 +2955,6 @@ const RULE_P = {
       const close = Math.max(0, tclose - Math.max(0, bal)) + Math.max(0, -bal);
       return { body, open, close };
     },
-    /** 本轮某次提交执行时是否在本仓根外(BP-5 的正向证据)。**只认同一次调用(同一个 Bash / PowerShell tool_use)内的证据**:
-     *  本轮动作逐次走,**每次调用起点一律是本仓根**(`callStart`;Bash 与 PowerShell 同),调用内按段跟踪 cwd。算「别处」的形态(任一即是):
-     *    · 本次调用内 `cd` / `pushd` / `chdir` / `Set-Location` / `sl` / `Push-Location` 到根外之后的提交段(去向由 `cdOf` 解:
-     *      子 shell `( … )` / 命令替换 `$( … )` 里的 cd 只作用到该层结束(`scope` 给层数;调用结束未闭合的层一律弹回);
-     *      大括号组 `{ …; }` 的 cd 持久(bash 语义);PowerShell 的 `( … )` 不是作用域 ⇒ 只剥符号、不开层;`-Path:` 冒号形照取值;
-     *      PowerShell 裸盘符 `E:` / 盘符相对 `E:sub` 回到该盘本次调用内上次所在,没见过的他盘 ⇒ 根外;
-     *      `cd ~` 类:本仓根在 Users|home/<名> 下 ⇒ 按该家目录解,否则视为根外);
-     *    · 提交段的 `git -C <根外>`(按序叠加,含 `~`)、`--work-tree` / `--git-dir` / `GIT_WORK_TREE=` / `GIT_DIR=`
-     *      (前缀,或同一调用内 `export` / 裸赋值 / `$env:`)——**任一**落在根外即算(`commitTargets`;提交进的是 git-dir 那个仓:
-     *      `--git-dir=../x/.git --work-tree=.` 只看 work-tree 会漏);
-     *    · 同一调用内去向解不出(UNK_PARSE:变量 / 命令替换 / `~user` / popd 栈空 / `cd -` 无前值 / 相对路径接在根外或解不出的位置后 /
-     *      bash 下同盘的裸盘符)之后的提交段 ⇒ 按 0aa11fd 之前语义**算可能在别处**(0aa11fd~ba5c9c2 视为本仓 ⇒ `git -C ~/notes` 等一律漏放)。
-     *  **同一调用内的 cd 一律按生效,不读工具结果正文**(2026-10-11 派出方裁定,删 `cdFailedFor` / `CD_FAIL` 与 gate-ctx 的
-     *    `err` / `errText`)。**`&&` 链同样按生效**:`cd <打错的根外路径> && git commit` 里提交没跑,闸仍把命令文本里的提交当提交
-     *    ⇒ 计别处(诚实误拦;原头注称「`&&` 链无需特判」是错的,红队 a8d5f844 BP-1、codex 257-p-shrink-r1 断言 3)。
-     *    曾在批 257–258 改为「Stop 时看目录在不在磁盘上」收回这条误拦(f995088 → be1d2fb,四轮复核共二十余条新形态),
-     *    最后 codex 258-p-turnsafe-r1 证:「此刻不在」证明不了「当时 cd 失败」(他仓 post-commit 钩子提交后挪仓 ⇒ 漏放)。
-     *    用户 2026-10-11 签 A:删机制、回到一律按生效,这条误拦登记为让出面(代价:P 账上多计 1 笔,最多提前一轮武装三通道)。
-     *    删推断的理由:从结果正文推断「哪个 cd 失败」本批连修三轮——10ccd42 报错调用一律按原地、b7b3bb1 Bash 记未知、
-     *    4abce92 按「失败行点名的目标」逐个判——每轮复核红队都打出新形态(a90f6b3f / aada7471 及其后各轮):PS 报错恒带当前位置
-     *    绝对路径(撞任一 cd 目标)、长路径折行、正文 500 字截断、同名目录撞行、`~` 被展开后点名的不是原串、切盘报错不带盘符、
-     *    exit 0 时 cd 失败根本不报错(`;` 链尾段成功)……文字推断是无底洞;语料 182 份里报错调用含 cd 段 149 次,cd 真失败只 5 次。
-     *  让出的面(cd 真失败、却按生效算;两者都要求**同一调用里** cd 失败与相对路径提交并存,语料近 0):
-     *    · cd 目标在根外且真失败、同调用内其后本仓提交(也失败)⇒ 计别处(诚实误拦;pos「已知残余:…切他仓真失败」钉着);
-     *    · `cd <打错的根外路径> && git commit`(提交没跑)⇒ 计别处(诚实误拦,用户 10-11 签 A;pos「已知残余:cd 打错的他仓 && 提交」钉着);
-     *    · cd 进根内子目录且真失败、其后相对 `git -C ../x` ⇒ 从那个不存在的子目录解、落回根内 ⇒ 漏放(neg「已知残余:…」钉着)。
-     *  **为什么不做跨调用跟踪**(2026-10-11 派出方裁定,删掉 Bash 调用边界回置 / 回置声明采信 / PS·Bash 分账 / 未知跨调用 /
-     *    认不出的 cd 外壳 / PS cd 失败原地 / pushd 栈跨调用整套):本批为它连修五轮(0aa11fd、afdd279、52779ec、620e556、f7306ec),
-     *    每轮复核红队都在跨调用边界上找出新形态,而这些形态在语料里全是 0 次(派出方自统计,本机 182 份主转录:PS 1346 次调用、
-     *    变量形 cd 0、Push/Pop-Location 0、回置声明 825 条里命令无 cd 类词 0 条、PS「上一次切目录、下一次不带 cd 提交」1 次);
-     *    52779ec 的语料回放显示「只靠跨调用状态判别处」的提交修后 0 个,真实他仓提交都是同一调用形(`cd /d/my-dotfiles && … git commit`)。
-     *  让出的面(登记):
-     *    · PowerShell 在一次调用里 `Set-Location` 他仓、下一次调用不带 cd 直接提交 ⇒ 判本仓(PS 跨调用若保持 cwd 即漏放;语料 1 次);
-     *    · Bash 上一次调用 cd 进根内子目录(CC 对根内 cd 跨调用保持)、本次 `cd ..` 后本仓提交失败 ⇒ 起点按根算、`..` 解出根外 ⇒
-     *      计别处(诚实误拦;pos「已知残余」夹具钉着);
-     *    · 非交互会话(`-p` / SDK / 云端)里 Bash cd 跨轮保持(本机 changelog 第 2408 行)⇒ 上一次 cd 他仓、本次相对路径提交 ⇒ 判本仓(漏放);
-     *    · 会话从仓内子目录启动时真实起点是该子目录不是根 ⇒ 相对 `cd ..` 差一层;窗口(上几轮)里的 cd 一律不看。
-     *  兜底:git 事实层(本仓 `基点..HEAD` 范围,`facts` / `tally`)不依赖 cwd 跟踪,仍独立兜住**本仓**提交;本函数只在
-     *    「本轮有提交命令、本仓范围里却没有本轮提交」时判那笔提交是不是落在别处(`commitsElsewhere`)。
-     *  CEILING:`cd "$(git rev-parse --show-toplevel)"` 后同一调用内本仓提交失败 ⇒ UNK_PARSE ⇒ 计别处(诚实误拦,与漏放同价);
-     *  cd 失败一律不认(上段让出面);
-     *  PS 内建 `cd..` / `cd\` / `cd~`(无空格的函数形,changelog 第 4856 行)与 `if …; then cd X; fi` / `do cd …` 等 cdOf 认不出的
-     *  cd 外壳 ⇒ 当非 cd 段(漏放,登记);walk 的 cd 识别仍是 bash 专用、与本函数两套 cd 模型(BP-3)未动。 */
-    commitOutsideRoot(ctx, root) {
-      const H = RULE_P._p;
-      if (!root) return false;
-      const R = H.resolve(null, root).replace(/\/+$/, "");
-      if (!/^([A-Za-z]:)?\//.test(R)) return false;
-      const home = /^((?:[A-Za-z]:)?\/(?:users|home)\/[^/]+)(?:\/|$)/i.exec(R)?.[1] ?? null;
-      const OUT = "\0out", UNK = "\0unk-parse";
-      const isPath = (l) => l !== OUT && l !== UNK;
-      const fix = (p) => String(p).replace(/\\/g, "/").replace(/^\/([a-z])(\/|$)/i, "$1:/");
-      const abs = (p) => /^([A-Za-z]:)?\//.test(fix(p));
-      const driveOf = (l) => (isPath(l) ? (/^([A-Za-z]):/.exec(l)?.[1] || "").toLowerCase() : "");
-      let st = null;                                 // 本次调用的 cwd 状态 {loc, prev, stack, lastOn};每次调用由 callStart 重起
-      /** 一个去向串解成 loc(cd 目标、-C、work-tree、git-dir 共用)。 */
-      const dest = (base, raw, ps) => {
-        const u = String(raw ?? "").replace(/^(["'])([\s\S]*)\1$/, "$2");
-        if (!u || /[$`%(]/.test(u)) return UNK;
-        const hm = /^~(?:[\\/](.*))?$/.exec(u);
-        if (hm) return home ? H.resolve(home, hm[1] || ".") : OUT;
-        if (/^~/.test(u)) return UNK;                // ~user 形
-        const dm = /^([A-Za-z]):(?![\\/])([\s\S]*)$/.exec(u);
-        if (dm) {                                    // 盘符相对:`E:` / `E:sub`
-          const d = dm[1].toLowerCase(), rd = driveOf(R), cur = st.lastOn.get(d);
-          if (!ps || cur === undefined) return d === rd ? UNK : OUT;   // bash 下同盘裸盘符语义不定
-          return dm[2] ? H.resolve(cur, dm[2]) : cur;
-        }
-        if (abs(u)) return H.resolve(null, u);
-        if (base === OUT) return UNK;
-        if (!isPath(base)) return base;              // 未知之后的相对路径:沿用未知
-        return H.resolve(base, u);
-      };
-      const isOut = (l) => !isPath(l) || H.outside(l, R);
-      for (const a of Array.isArray(ctx.actions) ? ctx.actions : []) {
-        const name = String((a && a.name) || "");
-        if (!/^(Bash|PowerShell)$/.test(name) || typeof (a.input && a.input.command) !== "string") continue;
-        const ps = name === "PowerShell";
-        let segs = [];
-        try { segs = segments(ps ? a.input.command : H.stripHeredoc(a.input.command), ps); } catch { continue; }
-        st = H.callStart(st, R);
-        // 同一调用内的 cd 一律按生效(不读结果正文判 cd 失败,理由与让出面见本函数头注)
-        let { loc, prev, stack } = st;
-        const frames = [];                           // 子 shell 层:进入前的 {loc, prev, stack, env}
-        let env = {};                                // 本调用内设过的 GIT_DIR / GIT_WORK_TREE(原始串,提交时按当时 cwd 解)
-        const enter = (n) => { for (let k = 0; k < n; k++) frames.push({ loc, prev, stack: [...stack], env: { ...env } }); };
-        const leave = (n) => { for (let k = 0; k < n && frames.length; k++) { const f = frames.pop(); loc = f.loc; prev = f.prev; stack = f.stack; env = f.env; } };
-        for (const seg of segs) {
-          const sc = H.scope(seg, ps);
-          if (!ps) enter(sc.open);
-          const body = sc.body;
-          const cd = body ? H.cdOf(body, ps) : null;
-          if (cd) {
-            const was = loc;
-            if (cd.pop) { loc = stack.length ? stack.pop() : UNK; prev = was; }
-            else if (!cd.stay) {                     // PowerShell 无参:原地
-              if (cd.back) loc = prev === null ? UNK : prev;
-              else if (cd.dyn) loc = UNK;
-              else if ("home" in cd) loc = home ? H.resolve(home, cd.home || ".") : OUT;
-              else loc = dest(loc, cd.to, ps);
-              if (/^(pushd|push-location)\b/i.test(body)) stack.push(was);
-              prev = was;
-            }
-            const d = driveOf(loc);
-            if (d) st.lastOn.set(d, loc);
-          } else if (body) {
-            const em = ps ? /^\$env:(GIT_DIR|GIT_WORK_TREE)\s*=\s*([\s\S]+)$/i.exec(body)
-              : /^(?:export\s+)?(GIT_DIR|GIT_WORK_TREE)=(\S*)$/.exec(body);
-            if (em) env[em[1].toUpperCase()] = em[2].trim();
-            const um = ps ? /^remove-item\s+(?:-path\s+)?env:(GIT_DIR|GIT_WORK_TREE)\s*$/i.exec(body) : /^unset\s+(GIT_DIR|GIT_WORK_TREE)\s*$/.exec(body);
-            if (um) delete env[um[1].toUpperCase()];
-            if (isCommitSeg(body) && H.commitTargets(gitArgs(body), env, loc, (b, x) => dest(b, x, ps)).some(isOut)) return true;
-          }
-          if (!ps) leave(sc.close);
-        }
-        leave(frames.length);                        // 调用结束:未闭合的子 shell 层一律弹回
-        Object.assign(st, { loc, prev, stack });
-      }
-      return false;
-    },
-    /** 每次调用的 cwd 起点:**一律本仓根 R**(Bash 与 PowerShell 同;不做跨调用跟踪,理由与让出面见 commitOutsideRoot 头注)。
-     *  `prev` = 上一次调用结束时的状态,刻意不用(变异「每次调用起点不回根」把它接回来,证人 = 两条「上一次调用 cd 他仓」反例)。 */
-    callStart(prev, R) {
-      const s = { loc: R, prev: null, stack: [], lastOn: new Map() };
-      const d = (/^([A-Za-z]):/.exec(R)?.[1] || "").toLowerCase();
-      if (d) s.lastOn.set(d, R);
-      return s;
-    },
-    /** 提交段的全部去向候选:当时 cwd 依次叠 `git -C`,再加 `--work-tree` / `--git-dir`(段内参数优先,否则本调用设过的
-     *  `GIT_WORK_TREE` / `GIT_DIR`,段首前缀并入 `g.env`)按叠完的目录解。`res(base, raw)` = 去向解析。任一在根外 ⇒ 别处。 */
-    commitTargets(g, env, loc, res) {
-      let dir = loc;
-      for (const c of (g && g.cdirs) || []) dir = res(dir, c);
-      const e = { ...env, ...((g && g.env) || {}) };
-      const wt = (g && g.workTree) ?? e.GIT_WORK_TREE ?? null, gd = (g && g.gitDir) ?? e.GIT_DIR ?? null;
-      return [dir, ...[wt, gd].filter((x) => typeof x === "string").map((x) => res(dir, x))];
-    },
-    /** 本轮(不含窗口)的命令语法承重证据:参数面承重提交 / 本轮 Write·Edit 承重件 / 本轮 Bash 写目标(cd 解析后)落承重件。 */
-    ownSyntaxCarrier(ctx) {
-      const H = RULE_P._p, isC = (p) => H.isCarrierOrEngine(p, ctx.hookCheckout || null);
-      if (H.carrierCommitCount(ctx) > 0) return true;
-      if ((ctx.writes || []).some(isC)) return true;
-      return H.cmdPairs(ctx, false).some(([cmd, d]) => { try { return H.writeTargets(cmd, isC, d).length > 0; } catch { return false; } });
-    },
-    /** git 事实在时的补充面是否命中(他仓绝对路径 / 提交落在别处)。只在本轮真提交过时看。 */
-    elsewhereHit(ctx, f) {
-      const H = RULE_P._p;
-      if (!(typeof ctx.didCommit === "function" && ctx.didCommit())) return false;
-      if (H.elsewhereCarrier(ctx, f.root, f)) return true;
-      return H.commitsElsewhere(ctx, f) && H.ownSyntaxCarrier(ctx);
-    },
 
     /** 红队 agent 且入参绑定闸文件/规则 id/diff(D11 + 红队 182 BP-9)。 */
     isBoundHunter(a) {
@@ -3418,37 +2995,6 @@ const RULE_P = {
       while ((m = re.exec(p))) out.push(RULE_P._p.fbTrim(m[1]));
       return out;
     },
-    /** base 能不能作「改动前」。拒:`HEAD` / `@`(及 `HEAD~0` / `HEAD^0`);git 事实在时,拒范围里**第一笔非原样装入的改闸提交及其之后**的任一笔
-     *  (红队 aa75af79 BP-3:那样回放拿改后对改后,恒为零新增)。范围里早于全部改闸提交的那几笔可以作 base(误拦猎手回件 FB-2)。
-     *  非 hex 的 ref(`master`、`HEAD~1`)交 `ctx.resolveRev`(hook 实时路径注入 `git rev-parse`)解析成 sha 再查范围
-     *  (codex 266-r2 §1:原对非 hex 一律认,`HEAD~1` 晚于本批第一笔改闸也放行);解析不了 ⇒ 不认;没有解析器(夹具 / 离线)⇒ 认。 */
-    fbBaseOk(rev, ctx) {
-      const r = String(rev || "").trim();
-      if (!r || /^(HEAD|@)([~^]0+)?$/i.test(r)) return false;   // HEAD~ / HEAD^ = HEAD~1,不是 HEAD(红队第七轮附节三④)
-      const f = ctx ? RULE_P._p.facts(ctx) : null;
-      let sha = r;
-      //   codex 266-r7 §1:十六进制原先跳过解析器,抄错的 `deadbee` 直接认 ⇒ 有 git 事实与解析器时十六进制也解析,解析不出不认
-      if (/^[0-9a-f]{7,64}$/i.test(r) && f && ctx && typeof ctx.resolveRev === "function") {
-        let got = null; try { got = ctx.resolveRev(r); } catch { got = null; }
-        if (typeof got !== "string" || !/^[0-9a-f]{7,64}$/i.test(got)) return false;
-        sha = got;
-      }
-      if (!/^[0-9a-f]{7,64}$/i.test(r)) {
-        if (!f) return true;
-        if (!ctx || typeof ctx.resolveRev !== "function") return true;
-        let got = null; try { got = ctx.resolveRev(r); } catch { got = null; }
-        if (typeof got !== "string" || !/^[0-9a-f]{7,64}$/i.test(got)) return false;
-        sha = got;
-      }
-      if (!f) return true;
-      const hex = sha.toLowerCase();
-      const hit = (sha) => typeof sha === "string" && sha.toLowerCase().startsWith(hex);
-      if (hit(f.head)) return false;
-      const cs = f.commits || [];
-      const firstEng = cs.findIndex((c) => !c.vendoredEngine && RULE_P._p.touches(c, (p) => RULE_P._p.ENGINE_REL.test(p)));
-      if (firstEng < 0) return true;
-      return !cs.some((c, i) => i >= firstEng && hit(c.sha));
-    },
     /** 红队 182 BP-9:起一次空 prompt 的 `_gate-bypass-hunter` 也满足收紧 ⇒ 与 W 的 reviewedOne 同法,
      *  入参须提及闸引擎文件名 / 规则 id / diff 文件——只证发起,不证采纳(与另两通道同一 CEILING)。 */
     hunterBound(a) {
@@ -3470,178 +3016,6 @@ const RULE_P = {
     //   批 302 把 P 跨模型格出路的分类挪进 codex-run;义务账 / 写入三态 / 安装方配置 / 开工闸同属闸代码——一并列入,D11 两猎手管到它们
     GATE_ENGINE: /scripts\/(hook-stop-closure|hook-guard|fp-audit|gate-replay|hook-remote-check|hook-start-gate|batch-goal|verify-laws|codex-run)\.mjs(?![\w-]|\.\w)|(?:^|[\s"'=])scripts\/(?:install-git-hooks\.mjs|git-hooks\/[\w.-]+\.mjs)(?![\w-]|\.\w)|scripts\/lib\/(?:gate-[\w-]+|write-effects|write-checks|write-state|debt-schema|obligations|install-config)\.mjs(?![\w-]|\.\w)|scripts\/gate-deps\/package(?:-lock)?\.json(?![\w-]|\.\w)|(?:^|[\s/"'=])(?:hook-stop-closure|hook-guard|fp-audit|hook-remote-check|write-effects|gate-(?:rules|ctx|carriers|registry|cmd|slice|difftier|replay))\.mjs(?![\w-]|\.\w)/i,
 
-    /** 本批提交是否**带进了闸引擎改动**(D11 收紧的适用面)。
-     *  · git 事实在 ⇒ **只认** `基点..HEAD` 上被带进的提交里有没有本仓闸引擎文件(派出方 a27628dd 口径①:
-     *    不认 400 窗口里任意一次闸写入——那是 BP-7 / 量化 a00051d 14/26 误拦的成因之一)。
-     *  · 取不到 ⇒ 回退语法判据:窗口 ∪ 本轮里**最后一次绑定红队之后**的闸写入 / 暂存(BP-7:红队之前的改动已被它覆盖)。
-     *  结果按 ctx 缓存(独立视角通道的谓词对每个动作都调它)。 */
-    _engMemo: new WeakMap(),
-    gateEngineTouched(ctx) {
-      const H = RULE_P._p;
-      if (!ctx || typeof ctx !== "object") return false;
-      if (H._engMemo.has(ctx)) return H._engMemo.get(ctx);
-      const f = H.facts(ctx);
-      // 批 279(用户 10-27「修闸 tag」):git 事实面上,范围里的改闸提交只在**本会话碰过闸**时才算本批的(selfTouched)
-      const v = f ? H.gitEngineUnhunted(f, ctx).length > 0 && H.selfTouched(ctx, f) : H.engineBySyntax(ctx);
-      H._engMemo.set(ctx, v);
-      return v;
-    },
-    /** 批 279:本会话碰过闸没有(「修闸 tag」;用户 2026-10-27 方案,判据与理由见 scripts/lib/gate-touch.mjs 头注)。并集,任一成立即真:
-     *  ① `ctx.gateTouched` 不是 false——hook 侧读 `.claude/.gate-touch.jsonl`(PreToolUse 按动作记,含子代理);
-     *     undefined(通道没接:夹具 / 回放)⇒ 真(保持旧判法);null(账读不了)⇒ 真(偏严);
-     *  ② 窗口 ∪ 本轮里看得见的闸写入(Edit / Write / 命令写目标)或带进别处改动的 git 子命令(钩子账写丢时的兜底);
-     *  ③ 本会话有**整树**提交命令(git add -A / . / commit -a),而范围里某笔改闸提交的时刻落在它之后 −2–300 秒
-     *     (钩子视野外的写:本会话跑的脚本写闸后整树提交;共用 checkout 时整树提交也会带走同目录里别人没提交的闸改动)。
-     *  残余(登记 D173):tag 一打上整个会话有效(误拦猎手 279 终版 FB-6);被拒 / 用户否掉的命令也已记(PreToolUse 先于权限,FB-2);
-     *  脚本在子进程里写闸并自己提交两头都看不见(红队 279 复审 BP-1,PF 提示让执行者自己认领)。 */
-    selfTouched(ctx, f) {
-      const H = RULE_P._p;
-      if (!ctx || ctx.gateTouched !== false) return true;
-      const w = H.win(ctx), root = ctx.hookCheckout || null;
-      const acts = [...((w && Array.isArray(w.actions)) ? w.actions : []), ...(Array.isArray(ctx.actions) ? ctx.actions : [])];
-      // 作用仓与闸路径都按仓根判(误拦猎手收窄版 FB-5、codex 279-r2 附 2):相对路径先拼到仓根(会话 cwd 按仓根近似),
-      //   仓外绝对路径不算;取不到仓根 ⇒ 退回原后缀判法(偏严)
-      const rootP = root || (f && f.root) || null;
-      const rootR = rootP ? H.resolve(null, rootP).replace(/\/+$/, "").toLowerCase() : null;
-      const absP = (p) => { const s = String(p || "").replace(/\\/g, "/"); return /^([A-Za-z]:)?\//.test(s) || s.startsWith("~") || !rootP ? s : `${rootP}/${s}`; };
-      // `.claude/worktrees/` 下是别的 checkout,按仓外算(批 279 末笔 FB-1;与 gate-touch rootUnder 同口径)
-      const under = (p) => { if (!rootR) return true; const s0 = absP(p); if (/^~|^\$/.test(s0)) return false; const s = H.resolve(null, s0).toLowerCase();
-        return (s === rootR || s.startsWith(rootR + "/")) && !/^\.claude\/worktrees(?:\/|$)/.test(s.slice(rootR.length + 1)); };
-      const eng = (p) => (rootR ? under(p) && H.isEnginePath(H.resolve(null, absP(p)), rootP) : H.isEnginePath(p, root));
-      const commitAts = [];
-      for (const a of acts) {
-        const name = String((a && a.name) || ""), inp = (a && a.input) || {};
-        const fp = inp.file_path || inp.notebook_path;
-        if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(name) && typeof fp === "string" && eng(fp)) return true;
-        if (/^(Bash|PowerShell)$/.test(name) && typeof inp.command === "string") {
-          const d = H.dOf(a);
-          let insideCommit = false;   // 本条命令里有没有落在本仓(或作用目录未知)的提交段
-          try {
-            if (H.writeTargets(inp.command, eng, d).length || H.gitPathArgs(inp.command, d).some(eng)) return true;
-            // 合并类 git:与 hook 侧同一判据(lib/gate-touch.mjs gitSegWhy;误拦猎手 279 终版 FB-3 / FB-4 / 附节二 3)
-            for (const { seg, cwd } of H.walk(inp.command, d)) {
-              const g = gitArgs(String(seg).trim().replace(/^(?:\(\s*|\{\s+)+/, "").replace(/^(?:\w+=\S*\s+)+/, ""));
-              const where = g && g.cdir ? (cwd && !/^([A-Za-z]:)?\//.test(String(g.cdir)) ? `${cwd}/${g.cdir}` : g.cdir) : cwd;
-              if (g && g.sub === "commit" && (!where || under(where))) insideCommit = true;
-              if (gitSegWhy(g, cwd, under, eng)) return true;
-            }
-          } catch { return true; }   // 解析失败 ⇒ 按碰过算(偏严)
-          // ③ 只认整树提交(git add -A / . / commit -a):共用 checkout 时它会把同目录里别人没提交的闸改动一起带走,算碰过是对的;
-          //   定向提交的路径已由上面 gitPathArgs 判过(误拦猎手 279 终版 FB-5);提交**全部**落在别的仓才不算(收窄版 FB-6;
-          //   批 279 末笔内存探针:`cd 别仓 && commit; cd 本仓 && add -A && commit` 原因前半段整条跳过)
-          if (insideCommit && Number.isFinite(a.at) && H.hasCommit(inp.command, d) && (() => { try { return gitWholeCommit(inp.command); } catch { return true; } })()) commitAts.push(a.at);
-        }
-      }
-      if (f && commitAts.length) {
-        for (const c of H.gitEngineCommits(f)) if (Number.isFinite(c.at) && commitAts.some((t) => c.at >= t - 2000 && c.at <= t + 300000)) return true;
-      }
-      return false;
-    },
-    engineBySyntax(ctx) {
-      const H = RULE_P._p, w = H.win(ctx), root = ctx.hookCheckout || null;
-      const acts = [...((w && Array.isArray(w.actions)) ? w.actions : []), ...(Array.isArray(ctx.actions) ? ctx.actions : [])];
-      const nPrior = (w && Array.isArray(w.actions)) ? w.actions.length : 0;
-      let lastB = -1, lastF = -1, lastBatchEdge = -1;
-      acts.forEach((a, i) => {
-        if (H.isBoundHunter(a)) lastB = i;
-        if (H.isBoundFalseBlockHunter(a, ctx)) lastF = i;
-        // 误拦猎手回件 FB-8–14:结清是批界——之前的闸写入归上一批,那批的 P 当时已结清过,不向误拦猎手追账。
-        //   codex 266-r2 §2:只认**真跑了** `batch-goal.mjs --clear`;`--arm` 同批重武装保留原基点,不是换批;
-        //   `rg "batch-goal.mjs --arm"`、echo 这串字都不算。判定复用 K/K0 的 `batchGoalOps`(读命令 / 打印段头不算执行、去引号后取开关;唯一实现),解析失败 ⇒ 不算批界(多追一段,宁拦)
-        if (/^(Bash|PowerShell)$/.test(String(a && a.name || ""))) {
-          let ops = []; try { ops = batchGoalOps({ actions: [a] }); } catch { ops = []; }
-          // 红队第三轮 BP-1 / BP-2:批界的意思是「上一批的 P 在当时那次 Stop 已结清过」——本轮自己的 --clear 还没经过 Stop,
-          //   `改闸 → 红队 → git add -A && commit && --clear` 一轮做完时它不是批界 ⇒ 只认前几轮窗口(w.actions)里的
-          if (ops.some((o) => o.op === "clear") && i < nPrior) lastBatchEdge = i;
-        }
-      });
-      // 误拦猎手第二轮附节二①(漏放):`batch-goal --clear && git add -A && git commit`、或结清后才 `git add -A` ⇒
-      //   批界之前的闸写入就在这笔整提交里,上一批的 P 并没结清过它们 ⇒ 批界不算(定向提交走 gitPathArgs,不受影响)
-      //   codex 266-r3 §2:批界所在那条命令只看 `--clear` **之后**的段——`git add -A && git commit && node batch-goal.mjs --clear`
-      //   (工装要求的「先提交、后结清」)不作废批界
-      const wholeAfter = (a, k) => {
-        if (!/^(Bash|PowerShell)$/.test(String(a && a.name || ""))) return false;
-        const cmd = String((a.input && a.input.command) || "");
-        try {
-          if (k > 0) return gitWholeCommit(cmd);
-          const segs = segments(cmd);
-          const ci = segs.findIndex((sg) => { try { return batchGoalOps({ actions: [{ name: "Bash", input: { command: sg } }] }).some((o) => o.op === "clear"); } catch { return false; } });
-          return segs.slice(ci + 1).some((sg) => gitWholeCommit(sg));
-        } catch { return true; }
-      };
-      if (lastBatchEdge >= 0 && acts.slice(lastBatchEdge).some((a, k) => wholeAfter(a, k))) lastBatchEdge = -1;
-      // 批 266(codex 266-r1 §1):两个猎手都覆盖到的才算覆盖 ⇒ 取较早那次;误拦猎手只追到最近一次批界之后
-      const last = Math.min(lastB, Math.max(lastF, lastBatchEdge));
-      const eng = (p) => H.isEnginePath(p, root);
-      for (const a of acts.slice(last + 1)) {
-        const name = String((a && a.name) || ""), inp = (a && a.input) || {};
-        const fp = inp.file_path || inp.notebook_path;
-        if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(name) && typeof fp === "string" && eng(fp)) return true;
-        if (/^(Bash|PowerShell)$/.test(name) && typeof inp.command === "string") {
-          try {
-            if (H.writeTargets(inp.command, eng, H.dOf(a)).length) return true;
-            if (H.gitPathArgs(inp.command, H.dOf(a)).some(eng)) return true;
-          } catch { /* 解析失败不算证据(回退面;git 事实面不受影响) */ }
-        }
-      }
-      return false;
-    },
-
-    /** 绝对路径且不在本 checkout 下(他仓 / 别的 checkout)。worktree 在仓根之内 ⇒ 不算「外」(派出方裁定:不算本仓)。 */
-    outside(p, root) {
-      const H = RULE_P._p, n = H.resolve(null, p).toLowerCase();
-      if (!/^([a-z]:)?\//.test(n)) return false;
-      if (!root) return true;
-      const r = H.resolve(null, root).toLowerCase().replace(/\/+$/, "");
-      return !(n === r || n.startsWith(r + "/"));
-    },
-    /** git 事实在时的补充面:git 看不见的**别的 checkout** 的承重提交(他仓宪法照样算,D93′)。
-     *  只认绝对路径落在本仓根之外的承重写入 / 暂存;相对路径默认在本 checkout,由 git 事实负责。 */
-    //   批 285(D149⑨,误拦):原把**窗口**(前几轮)里根外绝对路径的承重写入与本轮同等看待——前几轮只 `Edit E:/elsewhere/AGENTS.md`
-    //   没提交、本轮只在本仓提交(或本仓提交失败)⇒ 计 1 笔别处承重提交。现:本轮的写入 / 命令照旧直接算;窗口里的那部分
-    //   须本轮另有「提交落在别处」的正向证据(commitsElsewhere,同一调用内 cd / -C 根外)才算。`f` 缺(旧调用形)⇒ 窗口那部分不算。
-    //   代价(漏放,按用户「误拦比漏放贵」接受):前几轮写他仓承重件、本轮用 commitOutsideRoot 认不出的形态(变量 cd、嵌套 shell)
-    //   在他仓提交 ⇒ 不计;同轮另有本仓提交时 commitsElsewhere 为否(D149⑪ 老洞)⇒ 同样不计。
-    elsewhereCarrier(ctx, root, f) {
-      const H = RULE_P._p, w = H.win(ctx);
-      const isOut = (p) => H.outside(p, root) && H.isCarrierOrEngine(p);
-      const cmdHit = ([cmd, d]) => {
-        try { return H.writeTargets(cmd, isOut, d).length > 0 || (H.hasCommit(cmd, d) && H.gitPathArgs(cmd, d).some(isOut)); } catch { return false; }
-      };
-      if ((ctx.writes || []).some(isOut)) return true;
-      if (H.cmdPairs(ctx, false).some(cmdHit)) return true;
-      const winPairs = (w && Array.isArray(w.bashCmds)) ? w.bashCmds.map((cmd, i) => [cmd, w.bashDialects?.[i]]) : [];
-      if (!(((w && w.writes) || []).some(isOut) || winPairs.some(cmdHit))) return false;
-      try { return !!f && H.commitsElsewhere(ctx, f); } catch { return false; }
-    },
-
-    /** 触发面。 */
-    // ⚠️ 2026-08-27(D92)回退面的证据①放宽到「窗口 ∪ 本轮」:「干几轮活 → 最后 `git add -A && git commit`」
-    //   这一最自然的节奏下两条证据都结构性为空(实撞 120 轮 0 次响)。git 事实面上这件事不再成立(看的是落了什么),
-    //   回退面照旧保留它。
-    triggered(ctx) {
-      if (!ctx) return false;
-      const H = RULE_P._p, f = H.facts(ctx);
-      const committed = typeof ctx.didCommit === "function" && ctx.didCommit();
-      if (f) {
-        if (H.gitCarrierCommits(f).length) return true;
-        return H.elsewhereHit(ctx, f);
-      }
-      if (!committed) return false;
-      return H.triggeredBySyntax(ctx);
-    },
-    /** 回退面(git 事实取不到):本轮真提交过 且(参数面承重提交 / 窗口∪本轮承重写入 / cd 解析后的 Bash 承重写目标 / 闸引擎被动过)。 */
-    triggeredBySyntax(ctx) {
-      const H = RULE_P._p;
-      if (H.carrierCommitCount(ctx) > 0) return true;
-      const w = H.win(ctx);
-      if ([...(ctx.writes || []), ...((w && w.writes) || [])].some((p) => isCarrierPath(CARRIER_SURFACE, p))) return true;   // D86
-      // codex 185「你没问到」2:承重件经 Bash 改 + `git add -A` ⇒ writes 空、参数面无路径。Bash 写目标与 I/D11 同一实现。
-      if (H.cmdPairs(ctx, true).some(([cmd, d]) => { try { return H.writeTargets(cmd, (p) => isCarrierPath(CARRIER_SURFACE, p), d).length > 0; } catch { return false; } })) return true;
-      // 红队 3112024 轮 BP-1:两个判据对同一命令不得相反——已提交且闸引擎被动过 ⇒ 触发。
-      return H.gateEngineTouched(ctx);
-    },
-
     win(c) { try { return c && typeof c.window === "function" ? c.window() : null; } catch { return null; } },
 
     /** 取值域 = 窗口 ∪ 本轮,且**只取动作面**。窗口那层的 text 一个字都不读。 */
@@ -3652,70 +3026,7 @@ const RULE_P = {
       return prior.concat(own);
     },
 
-    // ══ 跨模型格:认 codex-run 自己写的作业记录(批 297,D203)══════════════════════════════════════
-    // 病史:原判据解析命令文本(段首 node + `codex-run.mjs` 当脚本参数 + `--task|--poll|--resume`,外加短路守卫、
-    //   去引号、拆 `bash -c` 包装三件补丁)。批 293 实撞 `cd <路径> && node …codex-run.mjs` 被短路守卫误拦;
-    //   批 296 给它剥 `cd` 前缀(分支 worktree-agent-a6ce555a894b4dc2d,保留作反例),codex 296-review-r1 实测放回
-    //   5 类新漏放(`cd⏎false && …`、`cd # && …`、大写 `CD`、双引号转义、PS 5.1 `cd . && …`)——命令形状表补不完,
-    //   与批 291 同族。闸规矩第一节 2 条:命令文本只作触发,不作证据或出口 ⇒ 停止补形状,改认 codex-run 的 worker
-    //   自己写的作业记录(`<os.tmpdir()>/codex-run-jobs/<id>.json`)。
-    // 判据(各腿同时成立才算一次「调用过」;`codexJobHits` 数的就是这种记录;r2 = 批 297 三路复审回件的修法):
-    //   ① 下界:startedAt ≥ `codexSince`。r2 改用**时间锚**(红队 BP-1 / 误拦猎手 FB-3 同一个病:原取 400 条池里最早的
-    //      时间戳,长会话可回溯几百小时、上一批 / 别的会话的作业能抵本批;发起那条滚出窗口、只剩 --poll 时诚实被拦):
-    //      r3(红队 r2 BP-1 / codex r2 §3)= **最晚的可信锚**:max(当前批状态的 armedAt——不论是否已结清(正常收尾顺序是
-    //      「提交 → --clear → Stop」,结清后批仍是本批),但 `foreign:true`(别的会话武装)的一律跳过;P 账上次结清时刻 settledAt
-    //      (settleP 写账时记));两者都没有才退回原窗口最早时间戳 `winStartAt`;全取不到 ⇒ 缺。
-    //   ② 上界(r2,红队 BP-3/BP-4、codex §3/§4):startedAt 与终态时刻(endedAt,没有就 resultAt)都 ≤ 取数方给的 `upper`
-    //      ——实时 = Stop 此刻,离线 / --audit = 本轮结束(本轮取不到时间戳 ⇒ upper=null ⇒ 一条都不认)。2099 年的手写记录不再永久生效。
-    //   ③ 归属(r2,误拦猎手 FB-2/FB-7):cwd 所在的 git 顶层(取数方从 cwd 往上找第一个含 `.git` 的祖先,不起 git;
-    //      剥 `\\?\` 前缀、能 realpath 就 realpath)是本仓根或本仓 `.claude/worktrees/<名>`。本仓普通子目录认,嵌套仓自然排除;
-    //   ④ threadId 非空(codex 真起了会话);
-    //   ⑤ state === "done" 且 exitCode === 0(codex 296-r1:`running` 是发起方先于 worker 写的,有意不认;
-    //      `done` 不看退出码——codex-run 对「退出码非 0 而正文非空」照记 done);
-    //   ⑥ resultAt 非空(r2,误拦猎手 FB-5:原在 Stop 时刻现 stat 结果件,结果件被挪 / worktree 删掉后诚实被拦;
-    //      worker 写结果件前记 resultAt,记录里有它即证写过)。
-    // **通道不可用的出路**(r2,误拦猎手 FB-1,D127 重演;批 302 D205 改取证面):①②③ 成立、state=failed 或 exitCode≠0,且作业记录带
-    //   codex-run 从**完整事件流**写的结构化字段 `unavailable.reason`(配额 / 429 / rate limit / 网络终态错误;分类唯一实现在 codex-run
-    //   `classifyUnavailable`,只看顶层 error / turn.failed 事件与 stderr 完整行,配置告警与超时不算)。原「取数方从日志尾窗抽 failLines + 本处 UNAVAIL 正则」已撤(D205 ①)。
-    //   `binSource=env`(CODEX_BIN 替身)的记录不计(D205 ②)。
-    //   `# TIMEOUT` 与裸 `timed out` **一律不算**:超时只说明作业超时(`--timeout-ms 1` 立刻就有),任务太大也会超时——出路是拆小重跑。
-    //   ⇒ 本格不阻断,改一行提示「通道不可用,收尾报告须登记欠账」(hit.soft;`blocking(ctx)` 只在有非 soft 命中时为真)。
-    //   这是工具输出里的事实,不是模型措辞(闸规矩第一节 2 条不受影响)。计账清零不认它(channelsMet 照旧算缺 ⇒ 账不清)。
-    // 只证「调用过」,不证「审过 / 被采纳」——P 的语义不变,只换取证面。
-    // 取数走注入:`ctx.codexJobs(since)` ⇒ `{ root, upper, jobs }`(生产 hook 经 liveCodexEnv().listJobs 读盘,目录集与 A 规则同一套:
-    //   hook 自己的作业目录 ∪ 转录里 CODEX_LOG 指出的目录;夹具键 `codexJobs`)。
-    //   未接(undefined)/ 取不到(null)/ 抛错 / 记录缺字段 ⇒ 不计,偏严,不抛(不得拖垮整个 Stop)。
-    // CEILING(已接受,派出方 297 r2 裁定):①作业记录不带会话号——同仓并行会话的作业会互相抵账;
-    //   ②随手跑一个与本批无关的短作业也能凑满这一格(只证调用过;「审的是不是这一批」归按批审,不归 P);
-    //   ③手写 json 伪造一条记录(ADR 0009 蓄意档,不防;上界已把它的持久性收窄到「写入时刻之前」);
-    //   ④子代理跑的 codex 也算(记录不分谁发车;此前子代理的命令根本不进主转录,D60);
-    //   ⑤作业目录被系统清理 ⇒ 记录没了 ⇒ 缺(误拦侧;codex-run 自己不清);
-    //   ⑥MCP 通路(`mcp__codex-cli__codex`)不经 codex-run、没有作业记录,保留原判据(工具名);
-    //   ⑦回放(gate-replay)里 codexJobs 冻结为未接 ⇒ 本格在回放里是盲的;
-    //   ⑧(r3,红队 r2 BP-4 / codex r2 §4 末)soft 之后「收尾报告须登记欠账」**没有机器核验**——归收尾回执那一批;
-    //   ⑨(r3,codex r2 §4)git 顶层归属按 Stop 时刻的**当前磁盘**算(cwd 往上找 .git),不是发起那一刻的快照——
-    //     发起后 worktree 被删 / 目录被挪 / 新建了 .git,归属会跟着变。
-    // 批 297 同时撤掉一个出口:原「真发起过 codex-run 且命令入参里带 429 字样 ⇒ 本格豁免」是命令文本当出口。
-    //   该豁免只长在窗口式老路(pLedger 未接)上,生产 hook 恒接 pLedger,早已不走那一支;MCP 通路的豁免代码照旧留在老路上。
-    winStartAt(ctx) {
-      let m = null;
-      for (const a of RULE_P._p.scopeActions(ctx)) if (a && Number.isFinite(a.at) && (m === null || a.at < m)) m = a.at;
-      return m;
-    },
-    /** 下界与它的来历:`{ at, how }`,how ∈ batch / ledger / window;全取不到 ⇒ null。 */
-    codexSince(ctx) {
-      const H = RULE_P._p, g = ctx && ctx.batchGoal, cands = [];
-      // r3:批状态的 armedAt 不论结清与否都算(结清态另有 clearedArmedAt 兜底);别的会话武装的(foreign)跳过
-      if (g && typeof g === "object" && g.foreign !== true) {
-        const t = Date.parse(String(g.armedAt || g.clearedArmedAt || ""));
-        if (Number.isFinite(t)) cands.push({ at: t, how: "batch" });
-      }
-      const s = ctx && ctx.pLedger && ctx.pLedger.settledAt;
-      if (Number.isFinite(s)) cands.push({ at: s, how: "ledger" });
-      if (cands.length) return cands.reduce((a, b) => (b.at > a.at ? b : a));
-      const w = H.winStartAt(ctx);
-      return w === null ? null : { at: w, how: "window" };
-    },
+    // ── 作业记录合格的几条腿(批 297 / 302 原有;时间窗那两条随 codexSince 删去,指纹绑定见 jobBinds)──
     normDir(p) { return String(p || "").trim().replace(/\\/g, "/").replace(/^\/\/\?\//, "").replace(/\/+$/, "").toLowerCase(); },
     /** 本仓主根:取数方给的 checkout 根;它本身是 `<主根>/.claude/worktrees/<名>` 时剥成主根。 */
     repoMain(root) {
@@ -3730,12 +3041,6 @@ const RULE_P = {
       if (!c || !main) return false;
       return c === main || (c.startsWith(pre) && /^[^/]+$/.test(c.slice(pre.length)));
     },
-    jobInWindow(startedAt, since) { return Number.isFinite(startedAt) && Number.isFinite(since) && startedAt >= since; },
-    /** 上界:startedAt 与终态时刻(endedAt,没有就 resultAt)都不晚于 upper;upper 取不到 ⇒ 不认。 */
-    jobBeforeUpper(j, upper) {
-      const end = Number.isFinite(j.endedAt) ? j.endedAt : j.resultAt;
-      return Number.isFinite(upper) && Number.isFinite(j.startedAt) && j.startedAt <= upper && Number.isFinite(end) && end <= upper;
-    },
     jobThreaded(j) { return typeof j.threadId === "string" && j.threadId.trim() !== ""; },
     jobFinished(j) { return j.state === "done" && j.exitCode === 0; },
     jobHasResult(j) { return Number.isFinite(j.resultAt); },
@@ -3746,1970 +3051,362 @@ const RULE_P = {
     },
     /** 批 302(D205 ②):`CODEX_BIN` 替身跑出的记录不计(既不算合格,也不给不可用出路)。没有 binSource 的旧记录照计。 */
     jobRealBin(j) { return j.binSource !== "env"; },
-    /** 作业记录的整份评估(detect、消息、计账同用):
-     *  `{ ok, unavailable: [J], seen: [{ id, why }] }`——ok=合格记录数;seen=窗口内、本仓、但没过某条腿的记录(消息里列,最多 5 条)。
-     *  任何一步取不到 ⇒ ok=0(偏严),不抛。 */
-    codexJobsEval(ctx) {
-      const H = RULE_P._p, out = { ok: 0, unavailable: [], seen: [], since: null };
+    /** base 能不能作「改动前」(批 313 改写:没有 git 事实范围了)。拒:`HEAD` / `@`(及 `HEAD~0` / `HEAD^0`);
+     *  有解析器(收尾钩子实时注入 `git rev-parse`)⇒ 解析不出不认;记录时另有 `fpOfRev` 与 `reviewFp` ⇒ base 那棵树的闸指纹与派单里的指纹
+     *  相同(回放拿改后对改后,恒为零新增)不认——改前「不能是范围里第一笔改闸提交及之后」在指纹面上的等价物。没有解析器(夹具 / 离线)⇒ 认。 */
+    fbBaseOk(rev, ctx) {
+      const r = String(rev || "").trim();
+      if (!r || /^(HEAD|@)([~^]0+)?$/i.test(r)) return false;   // HEAD~ / HEAD^ = HEAD~1,不是 HEAD(红队第七轮附节三④)
+      if (!ctx || typeof ctx.resolveRev !== "function") return true;
+      let got = null; try { got = ctx.resolveRev(r); } catch { got = null; }
+      if (typeof got !== "string" || !/^[0-9a-f]{7,64}$/i.test(got)) return false;
+      if (typeof ctx.fpOfRev === "function" && typeof ctx.reviewFp === "string") {
+        let bf = null; try { bf = ctx.fpOfRev(got); } catch { bf = null; }
+        if (typeof bf === "string" && bf === ctx.reviewFp) return false;
+      }
+      return true;
+    },
+    /** 派单里写的指纹:`--fp <16 位十六进制>`(与 `--base` 同一个习惯;值前的引号 / 反引号 / 加粗跳过),或贴进来的 `GATE_FP=<指纹>` 那一行。
+     *  去重后返回;**恰好一个**才认(写了多个不同的 ⇒ 不认,消息直说只写一个)。`--fp P` 这类误报记账写法(规则 id)形状不对,不会被当成指纹。 */
+    FP_ARG: /(?:--fp(?:[\s=\uFF1D]|\\[rnt])+[*"'\x60\u300C\u300E\u201C\u201D\u2018\u2019]*|\bGATE_FP=)([0-9a-f]{16})(?![0-9a-f])/gi,
+    fpOf(text) {
+      const out = new Set(); const re = new RegExp(RULE_P._p.FP_ARG.source, "gi"); let m;
+      while ((m = re.exec(String(text || "")))) out.add(m[1].toLowerCase());
+      return [...out];
+    },
+    /** 一次 Agent / Task 调用算不算某一格的派单(记录与提示同用这一份):`{ cell, type, fp, fpCount, problem }`;不是这三类子代理 ⇒ null。
+     *  cell ∈ bypass(`_gate-bypass-hunter`)/ falseblock(`_gate-false-block-hunter`)/ crossSub(`grill:` 开头,跨模型替补)。
+     *  两只猎手沿用改前 P 的认法:绑定闸文件 / 规则 id / diff(hunterBound),误拦猎手另要单一合格的 `--base`;problem ∈ unbound / base。
+     *  grill 替补只要指纹(它审什么由派单写,改前 P 也不要求 grill 绑定)。`over.fpText` = 指纹从哪段文字取(续派时取消息正文)。 */
+    qualify(a, ctx, over = {}) {
+      const H = RULE_P._p;
+      if (!a || !/^(Agent|Task)$/.test(String(a.name || ""))) return null;
+      const t = String((a.input && (a.input.subagent_type || a.input.agentType)) || "");
+      const cell = /^_gate-bypass-hunter$/.test(t) ? "bypass" : /^_gate-false-block-hunter$/.test(t) ? "falseblock" : /^grill:/.test(t) ? "crossSub" : null;
+      if (!cell) return null;
+      const fps = H.fpOf(over.fpText !== undefined ? over.fpText : String((a.input && a.input.prompt) || ""));
+      const fp = fps.length === 1 ? fps[0] : null;
+      const out = { cell, type: t, fp, fpCount: fps.length, problem: null };
+      if (cell === "crossSub") return out;
+      const ok = cell === "bypass" ? H.isBoundHunter(a) : H.isBoundFalseBlockHunter(a, { ...(ctx || {}), ...(fp ? { reviewFp: fp } : {}) });
+      if (!ok) out.problem = H.hunterBound(a) ? "base" : "unbound";
+      return out;
+    },
+    /** 转录里「回件已经到了」的合格派单 ⇒ 要记的到场行(纯函数;收尾钩子拿整份转录调,去重与落账在钩子侧)。
+     *  回件到了 = 该调用的 tool_result 不是「已转后台」的回执且不是错误(前台跑完),或非 assistant 条目里有
+     *  `<task-notification>` 带 `<tool-use-id>该调用</tool-use-id>` 与 `<status>completed</status>`(后台跑完;续派的回件按续派那次的调用号回来)。
+     *  续派(SendMessage 给同一只子代理)算一次新的调用:子代理按 Agent 回执里的 agentId(或派单的 name)对回原派单,类型、绑定取原派单,
+     *  指纹只取续派消息里的,`--base` 续派消息里写了就用消息的、没写用原派单的。
+     *  opts:{ resolveRev, fpOfRev }(误拦猎手 base 的核对)、skip(已记过的调用号集合,不再核)。 */
+    arrivals(entries, opts = {}) {
+      const H = RULE_P._p, uses = new Map(), agentOf = new Map(), done = new Map();
+      const textOf = (e) => {
+        const c = e && e.message && e.message.content;
+        const parts = typeof c === "string" ? [c] : Array.isArray(c) ? c.filter((b) => b && b.type === "text").map((b) => String(b.text || "")) : [];
+        if (e && e.attachment && typeof e.attachment.prompt === "string") parts.push(e.attachment.prompt);
+        return parts.join("\n");
+      };
+      for (const e of Array.isArray(entries) ? entries : []) {
+        if (!e || typeof e !== "object") continue;
+        const at = Date.parse(String(e.timestamp || ""));
+        const c = e.message && e.message.content;
+        if (e.type === "assistant") {
+          if (Array.isArray(c)) for (const b of c) {
+            if (!b || b.type !== "tool_use" || typeof b.id !== "string" || !b.input || typeof b.input !== "object") continue;
+            if (/^(Agent|Task)$/.test(String(b.name || ""))) {
+              uses.set(b.id, { kind: "agent", a: { name: b.name, input: b.input }, at });
+              if (typeof b.input.name === "string" && b.input.name) agentOf.set(b.input.name, b.id);
+            } else if (b.name === "SendMessage") {
+              const m = b.input.message;
+              uses.set(b.id, { kind: "send", to: String(b.input.to || ""), msg: typeof m === "string" ? m : JSON.stringify(m ?? ""), at });
+            }
+          }
+          continue;
+        }
+        if (/^api-/.test(String(e.type || ""))) continue;
+        if (Array.isArray(c)) for (const b of c) {
+          if (!b || b.type !== "tool_result" || !uses.has(b.tool_use_id)) continue;
+          const u = uses.get(b.tool_use_id), tur = (e.toolUseResult && typeof e.toolUseResult === "object") ? e.toolUseResult : {};
+          if (u.kind !== "agent") continue;
+          if (typeof tur.agentId === "string" && tur.agentId) agentOf.set(tur.agentId, b.tool_use_id);
+          const txt = typeof b.content === "string" ? b.content : Array.isArray(b.content) ? b.content.map((x) => String((x && x.text) || "")).join("") : "";
+          const bg = tur.isAsync === true || tur.status === "async_launched" || /^\s*Async agent launched/i.test(txt);
+          if (!bg && !b.is_error && txt.trim() && !done.has(b.tool_use_id)) done.set(b.tool_use_id, at);
+        }
+        const s = textOf(e);
+        if (!s.includes("<task-notification>")) continue;
+        for (const blk of s.split("<task-notification>").slice(1)) {
+          const id = /<tool-use-id>\s*([^<\s]+)\s*<\/tool-use-id>/.exec(blk), st = /<status>\s*([^<\s]+)\s*<\/status>/.exec(blk);
+          if (id && st && st[1] === "completed" && !done.has(id[1])) done.set(id[1], at);
+        }
+      }
+      const out = [], skip = opts.skip instanceof Set ? opts.skip : new Set();
+      for (const [id, u] of uses) {
+        if (!done.has(id) || skip.has(id)) continue;
+        let a = u.a, over = {}, via = null;
+        if (u.kind === "send") {
+          via = agentOf.get(u.to) || null;
+          const orig = via && uses.get(via);
+          if (!orig || orig.kind !== "agent") continue;
+          const op = String((orig.a.input && orig.a.input.prompt) || "");
+          a = { name: orig.a.name, input: { subagent_type: orig.a.input.subagent_type || orig.a.input.agentType,
+            prompt: H.fbBases({ input: { prompt: u.msg } }).length ? u.msg : op, context: `${op}\n${u.msg}` } };
+          over = { fpText: u.msg };
+        }
+        let q = null; try { q = H.qualify(a, opts, over); } catch { q = null; }
+        if (!q || q.problem || !q.fp) continue;
+        const t = done.get(id);
+        out.push({ cell: q.cell, fp: q.fp, at: Number.isFinite(t) ? t : (Number.isFinite(u.at) ? u.at : null), origin: { tool: id, agent: q.type, ...(via ? { via } : {}) } });
+      }
+      return out;
+    },
+
+    // ── 判定(唯一实现;收尾钩子的提示与关账的拒绝同用)────────────────────────────────────────────────
+    acceptedHas(acc, fp) { return Array.isArray(acc) && acc.includes(fp); },
+    rowBinds(r, fp) { return !!r && r.fp === fp; },
+    jobBinds(j, fp) { return typeof j.gateFp === "string" && j.gateFp === fp; },
+    /** 跨模型格:`{ ok, unavailable: [J], seen: [{ id, why }] }`。合格 = 本仓(cwd 所在 git 顶层是本仓根或本仓 `.claude/worktrees/<名>`)、
+     *  不是 CODEX_BIN 替身、作业记录的 `gateFp` == 现值、state=done 且 exitCode=0、threadId 非空、resultAt 非空。
+     *  通道不可用类失败(codex-run 从完整事件流写的 `unavailable.reason`)⇒ 进 unavailable:带本指纹的直接算;旧记录没带指纹的,
+     *  发起不早于 since(上一次基线 / 本批武装,取晚)才算。任何一步取不到 ⇒ ok=0(偏严),不抛。 */
+    crossEval(facts, fp) {
+      const H = RULE_P._p, out = { ok: 0, unavailable: [], seen: [] };
       try {
-        if (!ctx || typeof ctx.codexJobs !== "function") return out;
-        const since = H.codexSince(ctx);
-        if (!since) return out;
-        out.since = since;
-        const got = ctx.codexJobs(since.at);
-        if (!got || !Array.isArray(got.jobs)) return out;
+        const got = facts && facts.jobs;
+        if (!got || !Array.isArray(got.list)) return out;
         const main = H.repoMain(got.root);
         if (!main) return out;
-        for (const j of got.jobs) {
+        const since = Number.isFinite(facts.since) ? facts.since : null;
+        for (const j of got.list) {
           try {
-            if (!j || typeof j !== "object" || !H.jobInWindow(j.startedAt, since.at) || !H.jobInRepo(j.top, main)) continue;
+            if (!j || typeof j !== "object" || !H.jobInRepo(j.top, main)) continue;
             const id = String(j.id || "?");
             if (!H.jobRealBin(j)) { out.seen.push({ id, why: "CODEX_BIN 替身跑的(binSource=env),不计" }); continue; }
-            // 还在跑的先说(r2 误拦猎手 FB-4):它没有终态时刻,放到上界那条会被说成「时刻晚于此刻」,出路就丢了
-            if (j.state === "running") { out.seen.push({ id, why: `仍在跑:\`node ~/.claude/scripts/codex-run.mjs --poll ${id} --wait-ms 600000\` 等它结束再收尾` }); continue; }
-            if (!H.jobBeforeUpper(j, got.upper)) { out.seen.push({ id, why: "时刻晚于此刻 / 本轮结束(或终态时刻缺)" }); continue; }
+            if (!H.jobBinds(j, fp)) {
+              if (!j.gateFp && H.jobUnavailable(j) && since !== null && Number.isFinite(j.startedAt) && j.startedAt >= since) { out.unavailable.push(id); out.seen.push({ id, why: "通道不可用类失败(记录没带指纹,按发起时刻认)" }); continue; }
+              out.seen.push({ id, why: j.gateFp ? `作业记录的指纹是 ${j.gateFp},不是现值(审完又改过)`
+                : "作业记录没带指纹(旧版 codex-run 跑的:仓内版合回后跑 `node scripts/codex-entry-sync.mjs --install` 再重跑,或发起时显式写 `--fp <指纹>`)" });
+              continue;
+            }
+            if (j.state === "running") { out.seen.push({ id, why: `仍在跑:\`node ~/.claude/scripts/codex-run.mjs --poll ${id} --wait-ms 600000\` 等它结束` }); continue; }
             if (H.jobThreaded(j) && H.jobFinished(j) && H.jobHasResult(j)) { out.ok++; continue; }
             if (H.jobUnavailable(j)) { out.unavailable.push(id); out.seen.push({ id, why: "通道不可用类失败" }); continue; }
-            // 批 302 误拦 FB-5:记录里没有 binSource ⇒ 旧版 user 级 runner 跑的,它不写 unavailable 字段,通道不可用也给不了出路
-            const oldRunner = !Object.prototype.hasOwnProperty.call(j, "binSource")
-              ? "——记录缺 binSource / unavailable 字段,是旧版 user 级 runner 跑的:仓内版合回主干后跑 `node scripts/codex-entry-sync.mjs --install` 再重跑" : "";
-            out.seen.push({ id, why: (!H.jobFinished(j) ? `没有正常结束(state=${j.state},exitCode=${j.exitCode})`
-              : !H.jobThreaded(j) ? "没有 threadId" : "没有 resultAt(结果件没写成)") + (H.jobFinished(j) ? "" : oldRunner) });
+            out.seen.push({ id, why: !H.jobFinished(j) ? `没有正常结束(state=${j.state},exitCode=${j.exitCode})` : !H.jobThreaded(j) ? "没有 threadId" : "没有 resultAt(结果件没写成)" });
           } catch { /* 坏记录跳过 */ }
         }
       } catch { out.ok = 0; }
       return out;
     },
-    codexJobHits(ctx) { return RULE_P._p.codexJobsEval(ctx).ok; },
-    /** 某条通道在取值池上的计数:过谓词的动作数;跨模型格(`jobs: true`)另加合格作业记录数。detect、计账清零同用。 */
-    chCount(ctx, ch, pool) {
-      const n = (pool || []).filter((a) => { try { return ch.test(a, ctx); } catch { return false; } }).length;
-      return ch.jobs ? n + RULE_P._p.codexJobHits(ctx) : n;
-    },
-    /** 把 detect 的跨模型命中标上作业诊断;通道不可用 ⇒ soft(不阻断)。其余命中原样。 */
-    markCodex(ctx, out) {
-      const H = RULE_P._p, ch0 = H.CH.find((c) => c.jobs);
-      if (!out.some((h) => h.ch === ch0.key)) return out;
-      const ev = H.codexJobsEval(ctx);
-      return out.map((h) => (h.ch !== ch0.key ? h
-        : { ...h, jobs: ev.seen.slice(0, 5), since: ev.since, ...(ev.unavailable.length ? { soft: true, unavailable: ev.unavailable } : {}) }));
-    },
-
-    /** 三条通道。谓词的入参是**一次工具调用**(`{name, input}`),不是文本。
-     *  跨模型格的动作谓词只剩 MCP 通路(工具名含 codex);codex-run 那条走作业记录(`jobs: true` ⇒ `chCount` 另加)。 */
-    CH: [
-      { key: "跨模型(codex:判「我说的对不对」)", jobs: true,
-        test: (a) => /codex/i.test(String(a.name || "")) },
-      // ⚠️ D11 收紧(2026-09-06 用户亲签;法条 reporting.md#承重面三通道必跑 同批改):本批提交触及
-      //   **闸引擎文件**时,本通道只认红队 agent `_gate-bypass-hunter`——181 批双审证明闸修法的自测
-      //   全绿证明不了不漏放,而 grill 的通用视角没有「怎样绕过这条判据」这一专门问法。
-      //   第二参 ctx 可缺省(变异里的旧调用形态不带 ctx ⇒ 退回 grill/_ 通用口径)。
-      //   红队 182 BP-9:名字对了还不够——入参须绑定闸文件/规则 id/diff(`hunterBound`),空 prompt 起一次不算。
-      { key: "独立视角(只读子代理:判「我漏了什么」)",
-        test: (a, ctx) => {
-          if (!/^(Agent|Task)$/.test(String(a.name || ""))) return false;
-          const t = String((a.input && (a.input.subagent_type || a.input.agentType)) || "");
-          if (ctx && RULE_P._p.gateEngineTouched(ctx)) return RULE_P._p.isBoundHunter(a) || RULE_P._p.isBoundFalseBlockHunter(a, ctx);
-          return /^(grill:|_)/.test(t);
-        } },
-      { key: "外部先例(WebSearch/WebFetch:判「业界踩过没有」)",
-        test: (a) => /^(WebSearch|WebFetch)$/.test(String(a.name || "")) },
-    ],
-    // (`attempted(a)` 已删:红队 182 附节二 1 逮到它全仓零调用,而 D11 注释还把它列为「旧调用形态」——死零件不留。)
-
-    /** 按 diff 事实分档(批 257 条件 3,判据唯一实现在 `lib/gate-difftier.mjs`):本批承重面改动**全是测试文件**
-     *  ⇒ 免「跨模型」与「外部先例」两条;独立视角照欠(D11 不受影响)。注释与文案不分档(用户 10-10 裁:Q1-A、Q2 撤,D144)。
-     *  法条 = docs/laws/reporting.md「按 diff 事实分档」。
-     *  只在这两条真欠着时才取事实(要跑 git);事实取不到、未接通道(夹具不给)、或事实没覆盖本批全部承重写入
-     *  (写在别的 checkout,红队 c3 BP-7)⇒ 不分档,原样返回。 */
-    SOFT_CH: /跨模型|外部先例/,
-    tierFilter(ctx, out) {
-      const H = RULE_P._p;
-      if (!out.some((h) => H.SOFT_CH.test(String(h.ch))) || typeof ctx.diffTier !== "function") return out;
-      let facts = null;
-      try { facts = ctx.diffTier(); } catch { facts = null; }
-      const isC = (p) => isCarrierPath(CARRIER_SURFACE, p);
-      if (!classifyDiffTier(facts, isC).light) return out;
-      // 写入取**整个窗口**,不按批武装时刻切(红队 d1cae02 轮 BP-3/4/5):P 的义务按 `.p-ledger.json` 跨批累计,
-      //   上一批没过三通道的承重改动也在这笔义务里——只看本批会把累计来的义务一并免掉;按时间切还会被「晚武装」
-      //   「缺时间戳」绕开。代价:上一批改过法典、本批只改测试的批次拿不到分档(codex 终审 F1 的误拦,接受:偏严)。
-      const w = H.win(ctx);
-      const wa = (w && Array.isArray(w.actions)) ? w.actions : [];
-      const acts = [...wa, ...(ctx.actions || [])];
-      const writes = [];
-      for (const a of acts) {
-        const name = String(a && a.name || ""), inp = (a && a.input) || {};
-        if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(name) && typeof (inp.file_path || inp.notebook_path) === "string") writes.push(inp.file_path || inp.notebook_path);
-        if (/^(Bash|PowerShell)$/.test(name) && typeof inp.command === "string") {
-          try { writes.push(...bashWriteTargets(inp.command, CARRIER_SURFACE, { dialect: H.dOf(a) })); } catch { return out; }
-        }
+    /** 欠不欠审。facts = lib/gate-review.mjs 的 gatherReviewFacts(收尾钩子 mode=worktree、关账 mode=head)。返回
+     *  `{ status, fp, changed, anchorFp, missing, soft, cross, jobs, notes }`,status ∈
+     *    unknown(现值都取不到)/ unchanged(现值在已认可的指纹里,或没有基线行时等于本批基点)/ first(没有基线行也没有基点:头一回,放行)/
+     *    vendored(原样装入的闸副本)/ ok(三格齐;跨模型通道不可用且没有替补时 soft 非空,不拒、提示)/ missing(缺格)。
+     *  已认可的指纹 = 历次成功关账记下的基线(不只最后一行:各工作树共用一本,旧分支上关一个与闸无关的批不该被别的分支的基线拦;
+     *  回退到某个认可过的状态同理)。没有基线行 ⇒ 退用本批基点那棵树的指纹。 */
+    reviewVerdict(facts) {
+      const H = RULE_P._p, notes = [];
+      if (!facts || typeof facts !== "object" || facts.error || !facts.current || typeof facts.current.fp !== "string")
+        return { status: "unknown", why: String((facts && facts.error) || "取不到闸引擎指纹"), notes };
+      if (facts.ledgerError) notes.push(`到场记录读不了(${facts.ledgerError}),按没有记录算`);
+      if (facts.badRows) notes.push(`到场记录里有 ${facts.badRows} 行坏行,已跳过`);
+      const fp = facts.current.fp, accepted = Array.isArray(facts.accepted) ? facts.accepted : [];
+      if (H.acceptedHas(accepted, fp)) return { status: "unchanged", fp, notes };
+      let anchor = facts.lastBaseline && typeof facts.lastBaseline.fp === "string" ? facts.lastBaseline : null;
+      if (!accepted.length) {
+        if (facts.base && typeof facts.base.fp === "string") {
+          if (facts.base.fp === fp) return { status: "unchanged", fp, notes, via: "base" };
+          anchor = facts.base;
+        } else return { status: "first", fp, notes: facts.baseError ? [...notes, `${facts.baseError},按头一回放行`] : notes };
       }
-      if (w && Array.isArray(w.writes)) writes.push(...w.writes);
-      return coversWrites(facts, writes, isC) ? out.filter((h) => !H.SOFT_CH.test(String(h.ch))) : out;
+      const changed = changedFiles(anchor && anchor.files, facts.current.files);
+      const anchorFp = anchor ? anchor.fp : null;
+      if (facts.vendored === true) return { status: "vendored", fp, changed, anchorFp, notes };
+      const rows = (Array.isArray(facts.rows) ? facts.rows : []).filter((r) => H.rowBinds(r, fp));
+      const has = (cell) => rows.some((r) => r.cell === cell);
+      const missing = [];
+      if (!has("bypass")) missing.push("bypass");
+      if (!has("falseblock")) missing.push("falseblock");
+      const cx = H.crossEval(facts, fp);
+      let cross = null, soft = [];
+      if (cx.ok > 0) cross = "codex";
+      else if (cx.unavailable.length && has("crossSub")) cross = "sub";
+      else if (cx.unavailable.length) soft = cx.unavailable;
+      else missing.push("cross");
+      return { status: missing.length ? "missing" : "ok", fp, changed, anchorFp, missing, soft, cross, jobs: cx.seen.slice(0, 5), notes };
     },
-
-    hunterCh() { return RULE_P._p.CH.find((c) => /独立视角/.test(c.key)); },
-
-    /** 红队凭证池:闸引擎面上独立视角通道只认这里面的动作。
-     *  codex 185「你没问到」1(High):红队凭证得绑**本批**——上一批的红队调用不能抵本批。
-     *  ── git 事实在(红队 a27628dd / 量化 a00051d 之后,派出方口径②③)────────────────────────────
-     *    切点 = max(批武装时刻, **比本次范围更早的最后一次带闸引擎改动的提交**时刻),只在「本仓、按 git 事实带闸改动」
-     *    的提交处切——他仓提交、`--amend`、只改法典/ADR/src 的提交都不切(a00051d:26 次 D11 阻断里 14 次是这样切出来的误拦)。
-     *    宽松口径(派出方定):「红队 → 按回件修闸 → 提交」里的修闸提交在本次范围内,不切 ⇒ 这一轮红队抵账。
-     *    窗口动作须有有效时间戳且不晚于本轮最晚动作(同下面 191 ②③);本轮动作恒在池内。
-     *  ── 取不到 git 事实(回退,保持现状,fail-closed)──────────────────────────────────────────
-     *    主路径:动作带转录时间戳且 `batchGoal.armedAt` 在 ⇒ 切点 = max(武装时刻, 窗口最后一次**任意**提交);
-     *    再退:窗口里最后一次任意提交之后。「任何提交都切」的代价是「红队 → 记台账提交 → 关账」会被拦一次。
-     *    (191 两队红队:① 切点取 max 而非只取武装时刻;② 窗口动作**必须**有有效 at 才入池;③ 上界=本轮最晚动作;
-     *     ④ armedAt 按有限性判,epoch 不被真值兜底吞掉。红队 186:提交判定剥载荷后再看 --dry-run——现走 isCommitSeg。) */
-    armedAt(ctx) {
-      const parsedArm = Date.parse(String((ctx && ctx.batchGoal && ctx.batchGoal.armedAt) || ""));
-      return Number.isFinite(parsedArm) ? parsedArm : null;
+    CELL_NAME: { bypass: "红队猎手 `_gate-bypass-hunter`", falseblock: "误拦猎手 `_gate-false-block-hunter`", cross: "跨模型(codex)", crossSub: "跨模型替补(grill)" },
+    /** 每一缺格怎么补(提示与拒绝同用)。o.base = 本批开批基点(给误拦猎手的 --base 一个现成的值)。 */
+    cellFix(c, v, o = {}) {
+      if (c === "bypass") return `红队:派 \`_gate-bypass-hunter\`(只读),派单里点名本批闸文件名 / 规则 id / diff,并写 \`--fp ${v.fp}\`;回件到了收尾钩子自动记一行`;
+      if (c === "falseblock") return `误拦猎手:派 \`_gate-false-block-hunter\`,派单里点名闸文件名 / 规则 id / diff,写 \`--fp ${v.fp}\`,另写**一个** \`--base <改动前的提交>\`` +
+        `${o.base ? `(本批开批基点 ${String(o.base).slice(0, 12)})` : ""}(不能是 HEAD,也不能是闸文件已经和现值一样的提交)`;
+      return `跨模型:\`node ~/.claude/scripts/codex-run.mjs --task <任务文件>\`(审的是别的工作树就加 \`--cwd <那棵工作树>\`),作业记录自动带指纹,也可显式写 \`--fp ${v.fp}\`;等作业正常结束(state=done、有 resultAt)`;
     },
-    /** 窗口里时刻 ≥ cutAt(且有有效时间戳、不晚于本轮最晚动作)的动作 ∪ 本轮动作。cutAt=null ⇒ 整窗 ∪ 本轮。 */
-    poolAfter(ctx, cutAt) {
-      const H = RULE_P._p, w = H.win(ctx);
-      const wa = (w && Array.isArray(w.actions)) ? w.actions : [];
-      const own = Array.isArray(ctx.actions) ? ctx.actions : [];
-      if (cutAt === null || cutAt === undefined) return [...wa, ...own];
-      const upper = own.map((a) => a.at).filter(Number.isFinite).sort((x, y) => y - x)[0] ?? null;
-      return [...wa.filter((a) => Number.isFinite(a.at) && a.at >= cutAt && (upper === null || a.at <= upper)), ...own];
-    },
-    hunterPool(ctx) {
-      const H = RULE_P._p, w = H.win(ctx);
-      const wa = (w && Array.isArray(w.actions)) ? w.actions : [];
-      const own = Array.isArray(ctx.actions) ? ctx.actions : [];
-      const armedAt = H.armedAt(ctx);
-      const after = (cutAt) => H.poolAfter(ctx, cutAt);
-      const f = H.facts(ctx);
-      if (f) {
-        const cuts = [armedAt, f.engineAnchorAt].filter((x) => Number.isFinite(x));
-        return cuts.length ? after(Math.max(...cuts)) : [...wa, ...own];
+    /** 判定结论的说明行(收尾钩子的提示与 batch-goal 的拒绝 / 报告同用)。 */
+    verdictLines(v, o = {}) {
+      const H = RULE_P._p, L = [];
+      if (!v) return L;
+      if (Array.isArray(v.changed) && v.changed.length) L.push(`相对${v.anchorFp ? `基线 ${v.anchorFp}` : "基线"}变了的闸文件(${v.changed.length} 个):${v.changed.slice(0, 8).map((c) => `${c.path}${c.was ? "" : "(新增)"}${c.now ? "" : "(删除)"}`).join("、")}${v.changed.length > 8 ? " …" : ""}`);
+      if (Array.isArray(v.missing) && v.missing.length) {
+        L.push(`缺:${v.missing.map((c) => H.CELL_NAME[c] || c).join("、")}——都要落在现值指纹 ${v.fp} 上`);
+        L.push(`取指纹:\`${FP_CMD}\`(审的是别的工作树就加 \`--dir <那棵工作树>\`)⇒ 打印 GATE_FP=<指纹>`);
+        for (const c of v.missing) L.push(`  · ${H.cellFix(c, v, o)}`);
+        L.push("审完又改 ⇒ 指纹变,旧记录对新指纹不算;续派同一只猎手(SendMessage)时在消息里写新的 `--fp <指纹>` 也认,不必整个重跑。");
+        if (v.missing.includes("cross") && Array.isArray(v.jobs) && v.jobs.length) L.push(`看到的本仓作业记录各卡在:${v.jobs.map((j) => `${j.id} ${j.why}`).join(";")}`);
       }
-      const isCommitAction = (a) => /^(Bash|PowerShell)$/.test(String(a.name || "")) && H.hasCommit(String((a.input && a.input.command) || ""), H.dOf(a));
-      if (armedAt !== null && wa.some((a) => Number.isFinite(a.at))) {
-        let lastCommitAt = null;
-        for (const a of wa) if (isCommitAction(a) && Number.isFinite(a.at)) lastCommitAt = a.at;
-        return after(lastCommitAt !== null ? Math.max(armedAt, lastCommitAt) : armedAt);
-      }
-      let cut = -1;
-      wa.forEach((a, i) => { if (isCommitAction(a)) cut = i; });
-      return [...wa.slice(cut + 1), ...own];
+      if (Array.isArray(v.soft) && v.soft.length) L.push(`跨模型通道不可用(codex 作业 ${v.soft.join("、")} 以不可用类错误失败:配额 / 429 / rate limit / 网络终态错误;超时不算)⇒ 这一格不拦:` +
+        `改派一个 grill 只读子代理替补(派单写 \`--fp ${v.fp}\`),报告里写明是同模型替补。`);
+      for (const n of v.notes || []) L.push(`(${n})`);
+      return L;
     },
-    /** 某条通道的取值池:闸引擎面上的独立视角 = 红队凭证池,其余 = 窗口 ∪ 本轮。
-     *  hook 侧计账清零与 detect **同一张脸**(派出方 a27628dd 口径⑤:原来计账用整窗、判据用凭证池,注释说一致实际不是)。 */
-    channelPool(ctx, ch) {
-      const H = RULE_P._p;
-      return (ch === H.hunterCh() && H.gateEngineTouched(ctx)) ? H.hunterPool(ctx) : H.scopeActions(ctx);
-    },
-
-    // ── 合回分支的点名抵账(a2a9f58b BP-8)——2026-10-11 已撤 ──
-    //   codex 257-p-gitfacts-r2 断言 6 证伪:「红队 prompt 点名了分支名」可被只在背景里提到、明说不审的 prompt 满足 ⇒ 放过真欠账。
-    //   commitNames / namesAny / namedCover 三个函数随之删除(史料见 git 4c1b04b);BP-8 退回残余 D149④,待非文本判据。
-    //   批 285(D149④,只改注释):BP-8 **不是误拦**(红队 a12212b9 问 2:A+B 合起来的状态从没被红队过,第二次合回被要求补跑是未满足的要求),
-    //   此处与下方 hunterMet 两处原写「BP-8 误拦」系归错,已改。
-    /** 闸引擎面的红队凭证是否已在(detect、计账清零同一取值):时刻切点池里有绑定红队(点名覆盖已撤,见上)。 */
-    hunterMet(ctx) {
-      const H = RULE_P._p, ch = H.hunterCh();
-      // 点名覆盖(namedCover)已撤:codex 257-p-gitfacts-r2 断言 6 实证——prompt 只在背景里列了分支名、且明说不在审查范围,
-      //   照样抵掉该分支带进的闸改动 ⇒ 它会放过真欠账,不是单纯收紧误拦,不属窄例外③;BP-8 退回为残余(D149④;BP-8 本身不是误拦,见上方注)。
-      // 批 266:闸引擎面要红队(找漏放)与误拦猎手(找误拦,跑 gate-replay 回放)两者都在——
-      //   用户 10-19:「我们设计了一堆防漏放,结果误拦了,得不偿失」「这样二者才等级」(ADR 0028 / 265b-D1)
-      return H.hunterMissingWhich(ctx).length === 0;
-    },
-    /** 闸引擎面上还缺哪个 agent(按名);detect 消息与 hunterMet 同一取值。 */
-    hunterMissingWhich(ctx) {
-      const H = RULE_P._p, pool = H.hunterPool(ctx);
-      const has = (pred) => pool.some((a) => { try { return pred(a); } catch { return false; } });
-      // 红队第八轮附节三①曾改为「只看最后一次派单」;codex 266-r7 §2 复现其新增诚实误拦(第二单只复核回件、不重放,就顶掉第一单的合格回放)
-      //   ⇒ 撤回,任一次合格即认;「先派好 base、再派 HEAD 干活」的漏放归 D167㉚(核实际回放才分得清)
-      return [has(H.isBoundHunter) ? null : "_gate-bypass-hunter", has((a) => H.isBoundFalseBlockHunter(a, ctx)) ? null : "_gate-false-block-hunter"].filter(Boolean);
-    },
-    /** 三条通道各自是否已有凭证(与 detect 同一取值池、同一谓词)。 */
-    channelsMet(ctx) {
-      const H = RULE_P._p;
-      return H.CH.map((ch) => (ch === H.hunterCh() && H.gateEngineTouched(ctx)) ? H.hunterMet(ctx)
-        : H.chCount(ctx, ch, H.channelPool(ctx, ch)) > 0);
-    },
-
-    /** 每累计 K 次承重面提交,义务重新武装一次 ⇒ 各需 ceil(承重提交数 / K) 遍。
-     *  本轮至少算 1 次(触发时已确认本轮有承重提交,只是路径可能只落在 writes 上)。
-     *  git 事实在 ⇒ 范围本身就跨轮,计数取 `tally`(不再加窗口的命令语法计数,否则同一笔算两次)。 */
-    needRuns(ctx) {
-      const H = RULE_P._p;
-      const n = H.facts(ctx) ? Math.max(H.tally(ctx).n, 1) : H.carrierCommitCount(H.win(ctx)) + Math.max(H.carrierCommitCount(ctx), 1);
-      return { commits: n, need: Math.max(1, Math.ceil(n / H.rearm())) };
-    },
+    /** 本批(窗口 ∪ 本轮)有没有取过外部先例(WebSearch / WebFetch 的工具调用;正文里写的字不算)。 */
+    webSeen(ctx) { return RULE_P._p.scopeActions(ctx).some((a) => /^(WebSearch|WebFetch)$/.test(String((a && a.name) || ""))); },
   },
 
   detect: (ctx) => {
-    const H = RULE_P._p;
-    if (!H.triggered(ctx)) return [];
-    // ── 跨批持久计账(2026-08-22 用户亲签「改吧」;税因 = PRIOR_WINDOW_ENTRIES=400 的
-    //    条数窗口把几轮前的通道调用挤出视野,不是 armedAt——机制以此注为准)──
-    //    `ctx.pLedger` 三态:undefined=通道没接 ⇒ 走下面的窗口式老路(夹具兼容);
-    //    null=首跑无账 ⇒ 计 0;{carriers:n}=自上轮三通道后累计承重提交数。
-    //    语义:**每 N 次承重提交欠一轮三通道**(N = H.rearm(),2026-11-08 起缺省 10,原为 5)——累计+本轮 < N ⇒ 宽限放行;
-    //    ≥ N ⇒ 各通道欠 1 遍,照旧只认动作面。计数落账在 hook 侧(规则纯函数)。
-    // ── D11 独立于宽限(2026-09-07 用户「你自行判断」,我判:独立)────────────────
-    //   举例:宽限=每 5 次承重提交武装一次三通道;承重面多数是法典/agent/文档,四次里漏一次审代价可控。
-    //   闸引擎不同:181/182 两批**四轮复核每轮都抓出 High**(两句英文就过 S、目录记成已存在、退出码 3 吞成 null、
-    //   裸词 audit 免了公开仓教程),且全在自测全绿状态下——按宽限口径这两批 4/5 的闸引擎提交可以一次红队都不跑。
-    //   漏放贵于误拦:多跑一次红队≈10 分钟;漏一次=闸看起来在守而实际是装饰,且没人再撞。
-    //   ⇒ 触及闸引擎的提交,红队**每批必跑**,不计入宽限;另两通道仍按宽限。
-    const engine = H.gateEngineTouched(ctx);
-    const hunterCh = H.hunterCh();
-    const hunterPool = engine ? H.hunterPool(ctx) : [];
-    // 红队凭证:时刻切点池(与计账清零同一取值 `hunterMet`;点名覆盖已撤,D149④)
-    const hunterMissing = engine && !H.hunterMet(ctx);
-    const hunterHit = (commits) => ({ ch: hunterCh.key + "——闸引擎面每批必跑(D11 独立于宽限)", got: 0, need: 1, commits, every: H.rearm(), missing: H.hunterMissingWhich(ctx) });
-    if (ctx.pLedger !== undefined) {
-      const prior = ctx.pLedger ? ctx.pLedger.carriers : 0;
-      // a2a9f58b BP-1:计数从 git 事实取(范围内带承重改动、未记过账的提交数),取不到再退回命令语法——与 hook 计账同一份 `tally`
-      const effective = prior + H.tally(ctx).n;
-      if (effective < H.rearm()) return hunterMissing ? [hunterHit(effective)] : [];
-      const acts = H.scopeActions(ctx);
-      const out = [];
-      for (const ch of H.CH) {
-        if (engine && ch === hunterCh) {   // 红队凭证只认本批(见 hunterPool 注)
-          if (hunterMissing) out.push({ ch: ch.key, got: 0, need: 1, commits: effective, every: H.rearm(), missing: H.hunterMissingWhich(ctx) });
-          continue;
-        }
-        if (H.chCount(ctx, ch, acts) >= 1) continue;   // 带 ctx:D11 闸引擎面收紧;跨模型格另认作业记录(批 297)
-        out.push({ ch: ch.key, got: 0, need: 1, commits: effective, every: H.rearm() });
-      }
-      return H.tierFilter(ctx, H.markCodex(ctx, out));   // 批 297 r2:跨模型命中带作业诊断;通道不可用 ⇒ soft
+    const H = RULE_P._p, hits = [];
+    // ① 本轮的派单:像是要记的那三类却记不成(缺指纹 / 没绑定 / base 不合格)⇒ 在派出的这一轮就说,别等关账才发现
+    for (const a of Array.isArray(ctx.actions) ? ctx.actions : []) {
+      let q = null; try { q = H.qualify(a, ctx); } catch { q = null; }
+      if (!q || q.cell === "crossSub") continue;   // grill 用途多,没带指纹不提示(它只在跨模型通道不可用时才是替补)
+      if (q.problem || !q.fp) hits.push({ kind: "dispatch", cell: q.cell, problem: q.problem || (q.fpCount > 1 ? "fp-multi" : "fp-missing"),
+        key: `${q.cell}:${q.problem || q.fpCount}:${String((a.input && a.input.prompt) || "").length}` });
     }
-    const { commits, need } = H.needRuns(ctx);
-    const acts = H.scopeActions(ctx);
-    const out = [];
-    for (const ch of H.CH) {
-      // 批 266(codex 266-r1 §1 / 红队 aa75af79 BP-4):闸引擎格看 hunterMet(红队与误拦猎手两者都在),不按调用数
-      if (engine && ch === hunterCh) { if (hunterMissing) out.push({ ch: ch.key, got: 0, need: 1, commits, every: H.rearm(), missing: H.hunterMissingWhich(ctx) }); continue; }
-      const pool = (engine && ch === hunterCh) ? hunterPool : acts;   // 红队凭证只认本批
-      const mine = pool.filter((a) => { try { return ch.test(a, ctx); } catch { return false; } });   // 带 ctx:D11 闸引擎面收紧
-      const got = H.chCount(ctx, ch, pool);   // 跨模型格另认作业记录(批 297);豁免仍只看动作 mine(MCP 那条)
-      if (got >= need) continue;
-      // **豁免按通道分账**(2026-08-20 修,grill:testing 报 CRITICAL、本机实测复现):
-      //   原来豁免是**规则级的一个布尔**——任一条通道的一次垃圾调用只要入参里带失败词,
-      //   就把三条通道一起关掉。实测 `WebSearch({query:"限流"})` **两个字**放行全部。
-      //   那正是这条闸当初要治的病(「一句话能一次关掉三条通道」):
-      //   我把它从文本面搬到动作面,**搬了个家,病没治**——因为 `.some()` 不分通道。
-      //   现在:某条通道要豁免,失败痕迹必须落在**它自己**那次调用的入参上。
-      const excused = mine.some((a) => H.FAIL_MARK.test(JSON.stringify((a && a.input) || {})));
-      if (!excused) out.push({ ch: ch.key, got, need, commits, every: H.rearm() });
+    // ② 欠不欠审:工作树现状的指纹(钩子侧;关账侧拿 HEAD 的,同一个判定)
+    if (typeof ctx.reviewFacts === "function") {
+      let facts = null; try { facts = ctx.reviewFacts(); } catch { facts = null; }
+      const v = H.reviewVerdict(facts);
+      const web = (v.status === "missing" || v.status === "ok") && !H.webSeen(ctx);
+      if (v.status === "missing" || (Array.isArray(v.soft) && v.soft.length) || web) hits.push({ kind: "verdict", v, web });
     }
-    return H.tierFilter(ctx, H.markCodex(ctx, out));
+    return hits;
   },
+  // 提示去重按结构化身份(批 285 D184):判定那条按「基线 + 缺哪几格 + 软项 + 外部先例」认,同一状态只提示一次——改一个字指纹就变,
+  //   按指纹认会让改闸的每一轮都再提示一遍;派单那条按调用认。
+  noticeKey: (hits) => hits.map((h) => (h.kind === "verdict"
+    ? `v:${h.v.anchorFp || "-"}:${(h.v.missing || []).join(",")}:${(h.v.soft || []).length ? "soft" : ""}:${h.web ? "web" : ""}`
+    : `d:${h.key}`)).join("|"),
 
-  // ⚠️ **唯一合法豁免:通道本身不可用,且有动作证据。**
-  //   `kind:"action"` ⇒ 引擎把 ctx 的 text 剥空、says 恒假,**结构上不可能被一句话满足**;
-  //   INV-1 另外禁止阻断项挂 text 豁免,两条合起来才是边界。
-  //   判据比旧实现更紧一格:失败痕迹必须落在**那一次通道调用自己的入参**上,
-  //   而不是「本轮任何一个入参里出现过 429」——否则 `echo "HTTP 429"` 就是一张免死金牌
-  //   (旧实现正是这么写的:`toolUses.some(b => /rate.?limit|quota|429|…/.test(input))`)。
-  //   代价写在明处:tool_result 不在 ctx 的可见面上,所以**只有把痕迹带进入参**
-  //   (重试命令里注明、poll 的 job 带错误码)才豁免得掉。**拿不到动作证据即不豁免。**
-  //   ⚠️ **2026-08-20:规则级 exempts 已撤,豁免下沉进 detect 按通道分账。**
-  //   撤它的理由是实测出的绕过:规则级豁免是**一个布尔**,引擎命中即 `continue` 丢掉全部 hits
-  //   ⇒ 任一条通道的一次垃圾调用(`WebSearch({query:"限流"})`,两个字)关掉三条通道,
-  //   包括压根没跑过的那两条。这与本条闸当初要治的病是同一个,只是从文本面搬到了动作面。
-  //   **一个规则级布尔天生管不了「哪条通道短了」——这不是判据写松了,是位置放错了。**
-  exempts: [],
-
-  message: (hits) => {
-    const h0 = hits[0];
-    // codex 185 Q5:只欠红队(闸引擎面、宽限内)时,消息按实际缺项说,别再念「三通道各需 1 遍」
-    const hunterOnly = hits.length === 1 && /闸引擎面每批必跑/.test(String(h0.ch));
-    if (hunterOnly) {
-      // 误拦猎手第二轮 FB-18:按实际缺项点名,别让只缺误拦猎手的人白跑一次红队;base 的口径是「P 范围里」第一笔改闸提交
-      const miss = Array.isArray(h0.missing) && h0.missing.length ? h0.missing : ["_gate-bypass-hunter", "_gate-false-block-hunter"];
-      const who = miss.length === 2 ? "两个都要起——`_gate-bypass-hunter`(找漏放)与 `_gate-false-block-hunter`(找误拦,跑 scripts/gate-replay.mjs 回放)"
-        : miss[0] === "_gate-bypass-hunter" ? "缺红队 `_gate-bypass-hunter`(找漏放);误拦猎手那格已有"
-        : "缺误拦猎手 `_gate-false-block-hunter`(找误拦,跑 scripts/gate-replay.mjs 回放;已起过但 `--base` 不合格也算缺);红队那格已有";
-      return `**闸引擎面提交,红队 / 误拦猎手未跑齐**(D11,独立于「每 ${h0.every} 次武装一次」的宽限;本会话 P 账累计 ${h0.commits} 次承重提交——批 284 起按会话分账、只数本会话提交时刻附近落的提交;另两通道仍在宽限内)。\n` +
-        `      本项只对**本会话碰过闸**的会话响(修闸 tag:写过闸文件 / 合并类 git / 可写 codex,含子代理;账 .claude/.gate-touch.jsonl,按本会话 sid 查 why 字段)。\n` +
-      `      别的会话已按两猎手审过的改闸提交按 sha 认账、不再要你审;tag 若是误记(只读命令被记上)⇒ 照实记 --fp P。\n` +
-        `      处置:${who},` +
-        `prompt 里带上本批闸文件名 / 规则 id / diff 文件(空 prompt 不算,上一批的调用不抵账);误拦猎手派单里**只写一个** \`--base <sha>\`(只认 --base 参数,说明文字里的 base: 不算;写了多个不同的 --base——哪怕是「别用 --base HEAD」的提醒——也不认),sha 要早于 P 范围(本会话上次 P 结清以来)里第一笔改闸提交(不能填 HEAD,也不能填那一笔及之后的提交——那样回放恒为零新增;有疑问就填开工前的提交 sha)。回件处置后再提交或关账。grill 在此格**不充分**。`;
+  message: (hits, ctx) => {
+    const H = RULE_P._p, out = [];
+    const vh = hits.find((h) => h && h.kind === "verdict"), v = vh && vh.v;
+    const base = ctx && ctx.batchGoal && ctx.batchGoal.baseCommit;
+    // 首行要自足:收尾钩子给模型的只有每条命中的首行(brief),后面几行只进 stderr / 日志。
+    const SHORT = { bypass: "红队猎手", falseblock: "误拦猎手", cross: "跨模型", crossSub: "grill 替补" };
+    const head = [];
+    if (v && v.status === "missing") head.push(`改了闸引擎文件,现值指纹 ${v.fp} 上还缺 ${(v.missing || []).map((c) => SHORT[c] || c).join("、")}——` +
+      `两只猎手的派单写 \`--fp ${v.fp}\`(误拦猎手另写一个 \`--base <改动前的提交>\`),跨模型用 codex-run(作业记录自动带指纹);缺着关账,\`batch-goal --clear\` 会以 review-missing 拒`);
+    if (v && Array.isArray(v.soft) && v.soft.length) head.push(`跨模型通道不可用(codex 作业 ${v.soft.join("、")})⇒ 改派一个 grill 只读子代理替补(派单写 \`--fp ${v.fp}\`),报告里写明是同模型替补`);
+    if (vh && vh.web && !(v && v.status === "missing")) head.push("改了闸引擎文件,外部先例还没查(WebSearch / WebFetch;它绑不了指纹,只提示、不进关账)");
+    for (const h of hits.filter((x) => x && x.kind === "dispatch")) {
+      const who = SHORT[h.cell] || h.cell;
+      head.push(h.problem === "unbound" ? `本轮派的${who}派单没点名闸文件名 / 规则 id / diff,回件到了也不记`
+        : h.problem === "base" ? `本轮派的${who}派单要只写一个合格的 \`--base <改动前的提交>\`(不能是 HEAD),现在回件到了也不记`
+        : `本轮派的${who}派单${h.problem === "fp-multi" ? "写了多个不同的 `--fp`" : "没带 `--fp <指纹>`"},回件到了也不记——取指纹 \`${FP_CMD}\`(审别的工作树加 \`--dir\`),续派(SendMessage)时在消息里补上也认`);
     }
-    // 批 297 r2(误拦猎手 FB-1):只剩「跨模型格通道不可用」⇒ 一行提示(本项此时不阻断,见 blocking)
-    const hard = hits.filter((h) => !h.soft);
-    const soft = hits.filter((h) => h.soft);
-    const softLine = soft.length ? `      跨模型格**通道不可用**(codex 作业 ${soft.flatMap((h) => h.unavailable || []).join("、")} 以不可用类错误失败:配额 / 429 / rate limit / 网络终态错误;超时不算)⇒ 本格放行,` +
-      `**收尾报告须登记欠账**(写明作业号与失败原因,通道恢复后补跑)。\n` : "";
-    if (!hard.length) return `承重面批次三通道:跨模型格通道不可用,本格不阻断(提示)。\n${softLine}`;
-    const sinceTxt = (s) => (!s ? "窗口起点取不到(本批没武装、P 账没结清过、窗口里也没有时间戳)⇒ 一条记录都不认"
-      : `窗口 = ${s.how === "batch" ? "本批武装以来" : s.how === "ledger" ? "上次 P 账结清以来(本批没武装)" : "跨轮窗口里最早一条动作以来(本批没武装、P 账没结清过)"}(${new Date(s.at).toISOString()} 起)`);
-    const codexHit = hard.find((h) => /跨模型/.test(String(h.ch)));
-    const jobLines = codexHit ? (`      跨模型格认的是 codex-run **自己写的作业记录**(<系统临时目录>/codex-run-jobs/<J>.json),不看命令怎么写;${sinceTxt(codexHit.since)}。\n` +
-      `      合格 = 窗口内发起、cwd 所在 git 顶层是本仓根或本仓 .claude/worktrees/<名>、state=done 且 exitCode=0、threadId 非空、resultAt 非空、` +
-      `startedAt 与终态时刻不晚于此刻;MCP 通路(mcp__codex-cli__codex)照旧按工具调用算。\n` +
-      (Array.isArray(codexHit.jobs) && codexHit.jobs.length
-        ? `      窗口内看到的本仓记录(最多 5 条)各卡在:${codexHit.jobs.map((j) => `${j.id} ${j.why}`).join(";")}。\n`
-        : `      窗口内没看到本仓的作业记录 ⇒ 用 \`node ~/.claude/scripts/codex-run.mjs --task <任务文件>\` 跑一次跨模型复核。\n`)) : "";
-    return `承重面批次三通道未跑够(本会话 ${h0.commits} 次承重面提交 ⇒ 各需 ${h0.need} 遍,` +
-      `每 ${h0.every} 次重新武装一次)。缺:${hard.map((h) => `${h.ch} ${h.got}/${h.need}`).join(" / ")}\n` +
-      (hard.some((h) => /闸引擎面每批必跑|独立视角/.test(String(h.ch))) && RULE_P._p ?
-        `      （闸引擎面的「独立视角」要 \`_gate-bypass-hunter\` 与 \`_gate-false-block-hunter\` 两者都在,且入参绑定闸文件/规则 id;误拦猎手派单里只写一个 \`--base <sha>\`(早于 P 范围里第一笔改闸提交;多个不同的 --base 不认)${(() => { const ms = hard.flatMap((h) => Array.isArray(h.missing) ? h.missing : []); return ms.length === 1 ? `;**本次缺的是 \`${ms[0]}\`**` : ""; })()};grill 在该格不充分——D11。）\n` : "") +
-      jobLines + softLine +
-      `      **「本轮不需要」不是豁免**——当日自审第⑤⑥⑦问六次全答「不需要」、零次触发行动,\n` +
-      `      而同日一跑三通道:codex 判死我 4/5 条诊断,grill 报出 97 条变异里 40 条在「全绿」下存活。\n` +
-      `      (本批承重面改动若**全是测试文件**——*.test.* / *.spec.* / *.selftest.mjs / .nlpm-test/——跨模型与联网两条自动免,\n` +
-      `      独立视角照欠;注释与文案不分档;法条 reporting.md「按 diff 事实分档」,只认 git 改动清单,不认说法。)\n` +
-      `      计数只认动作面与作业记录:正文、写进文件的正文、被读文件的内容、提交信息里写出这些字面量,\n` +
-      `      **一次都不算**(全语料实测:306 次旧命中里只有 16 次是真调用)。\n` +
-      `      grill 六个单 agent(architecture/security/testing/error-handling/edge-cases/recon)\n` +
-      `      属只读子代理,宪法恒定条款 8 已常设授权,**不必用户点名**。`;
+    out.push(`**规则 P(只提示)**:${head.join(";") || "闸引擎审查有一项要看"}。`);
+    if (v) out.push(...H.verdictLines(v, { base }));
+    if (vh && vh.web) out.push("外部先例:本批还没有 WebSearch / WebFetch 的调用——查一次同类做法(只提示;它和内容无关、绑不了指纹,不进关账)。");
+    for (const h of hits.filter((x) => x && x.kind === "dispatch")) {
+      const who = H.CELL_NAME[h.cell] || h.cell;
+      if (h.problem === "unbound") out.push(`本轮派的${who}派单里没点名闸文件名 / 规则 id / diff ⇒ 不算这一格,回件到了也不记;重派时写上。`);
+      else if (h.problem === "base") out.push(`本轮派的${who}派单里要**只写一个** \`--base <改动前的提交>\`(只认 --base 参数;不能是 HEAD,也不能是闸文件已经和现值一样的提交)⇒ 现在不合格,回件到了也不记。`);
+      else out.push(`本轮派的${who}派单里${h.problem === "fp-multi" ? "写了多个不同的 `--fp`" : "没有 `--fp <指纹>`"} ⇒ 回件到了也不记。取指纹:\`${FP_CMD}\`(审别的工作树加 \`--dir <那棵工作树>\`);` +
+        "补法:续派同一只猎手(SendMessage),消息里写 `--fp <指纹>`,回件到了就记,不必整个重跑。");
+    }
+    return out.join("\n      ");
   },
 
   // ⚠️ 变异必须动**判据内部**再跑原用例,不能换成恒真/恒假的壳(codex 060 判死过那种)。
-  //   这四条各自复现一种「历史上真出现过或差点写成」的错法,证人已逐条核实。
+  //   批 313:改前「依赖阻断」的变异(S1b 迁移才阻断两向、soft 吞硬缺口)随收尾钩子的阻断一起没了——拒绝挪到关账,那一侧的
+  //   判词由 batch-goal 自测钉(review-missing 各条);这里另钉一条「P 又阻断了」。宽限 / 分账 / git 事实 / 修闸 tag / 语法回退 / 分档
+  //   各条变异钉的零件已删。作业记录合格的几条腿、猎手认法、指纹绑定、已认可指纹、原样装入、替补、外部先例各钉放宽向。
   mutations: [
-    // ── 批 297(D203):作业记录判据五条腿各钉一条放宽向 + 两条归一 + 回退旧判据(证人 = pos / neg 里「297:」各条)──
-    { name: "297 跨模型格回到解析命令文本(段首 node + codex-run.mjs --task 即算)", apply: swapP({ codexJobHits: () => (ctx) =>
-      (ctx.bashCmds || []).filter((c) => /(^|[\s;&|(])node\s+\S*codex-run\.mjs\s+--(task|poll)/.test(String(c))).length }) },
+    { name: "313 P 在收尾钩子里又阻断了", apply: (r) => ({ ...r, blocking: true }) },
+    // 作业记录的腿(批 297 / 302 原有,改钉新判定)
     { name: "297 不看 threadId", apply: swapP({ jobThreaded: () => () => true }) },
     { name: "297 不看退出码(只要 state=done)", apply: swapP({ jobFinished: () => (j) => j.state === "done" }) },
     { name: "297 不看 state(只要退出码 0)", apply: swapP({ jobFinished: () => (j) => j.exitCode === 0 }) },
     { name: "297 不看结果件", apply: swapP({ jobHasResult: () => () => true }) },
-    { name: "297 不看窗口起点", apply: swapP({ jobInWindow: () => () => true }) },
     { name: "297 不看 cwd", apply: swapP({ jobInRepo: () => () => true }) },
     { name: "297 cwd 按前缀认(子目录 / 同名前缀目录也算)", apply: swapP({ jobInRepo: () => (cwd, main) => RULE_P._p.normDir(cwd).startsWith(main) }) },
-    { name: "297 根不剥 worktree(hook 在 worktree 里跑时,主根与兄弟 worktree 的作业都不认)", apply: swapP({ repoMain: () => (r) => RULE_P._p.normDir(r) || null }) },
+    { name: "297 根不剥 worktree(hook 在 worktree 里跑时,主根的作业不认)", apply: swapP({ repoMain: () => (r) => RULE_P._p.normDir(r) || null }) },
     { name: "297 路径不归一大小写", apply: swapP({ normDir: () => (p) => String(p || "").trim().replace(/\\/g, "/").replace(/^\/\/\?\//, "").replace(/\/+$/, "") }) },
     { name: "297 r2 路径不剥 \\\\?\\ 前缀", apply: swapP({ normDir: () => (p) => String(p || "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() }) },
-    { name: "297 窗口起点取不到 ⇒ 不设下界(按 0)", apply: swapP({ winStartAt: (orig) => (ctx) => { const v = orig(ctx); return v === null ? 0 : v; } }) },
-    // r2 ①:下界时间锚三向
-    { name: "297 r2 下界退回 400 条池里最早时间戳(不认批武装 / 账结清)", apply: swapP({ codexSince: () => (ctx) => { const w = RULE_P._p.winStartAt(ctx); return w === null ? null : { at: w, how: "window" }; } }) },
-    // r3 ①:已结清不作锚(r2 口径)/ 外来批也作锚 / 两锚不取最晚(批优先)
-    { name: "297 r3 已结清的批不作锚(退回 r2 口径)", apply: swapP({ codexSince: (orig) => (ctx) => orig(ctx && ctx.batchGoal && ctx.batchGoal.cleared ? { ...ctx, batchGoal: null } : ctx) }) },
-    { name: "297 r3 外来批也作锚", apply: swapP({ codexSince: (orig) => (ctx) => orig(ctx && ctx.batchGoal && ctx.batchGoal.foreign ? { ...ctx, batchGoal: { ...ctx.batchGoal, foreign: false } } : ctx) }) },
-    { name: "297 r3 两锚不取最晚(有批就用批)", apply: swapP({ codexSince: (orig) => (ctx) => {
-      const g = ctx && ctx.batchGoal, t = g && g.foreign !== true ? Date.parse(String(g.armedAt || g.clearedArmedAt || "")) : NaN;
-      return Number.isFinite(t) ? { at: t, how: "batch" } : orig(ctx); } }) },
-    // r3 ②:不可用出路收窄三向
-    // 批 302(D205):分类挪到 codex-run(完整事件流);P 这一侧的反向探针改钉「替身不计」与「外置 worktree 同仓身份」
     { name: "302 CODEX_BIN 替身照计(binSource=env 不排除)", apply: swapP({ jobRealBin: () => () => true }) },
-    { name: "297 r2 不认 P 账结清时刻", apply: swapP({ codexSince: (orig) => (ctx) => orig(ctx && ctx.pLedger ? { ...ctx, pLedger: { ...ctx.pLedger, settledAt: null } } : ctx) }) },
-    // r2 ②③:上界三向
-    { name: "297 r2 不设上界", apply: swapP({ jobBeforeUpper: () => () => true }) },
-    { name: "297 r2 上界只看 startedAt(不看终态时刻)", apply: swapP({ jobBeforeUpper: () => (j, upper) => Number.isFinite(upper) && Number.isFinite(j.startedAt) && j.startedAt <= upper }) },
-    { name: "297 r2 上界取不到 ⇒ 当无上界", apply: swapP({ jobBeforeUpper: (orig) => (j, upper) => (Number.isFinite(upper) ? orig(j, upper) : true) }) },
-    // r2 ⑦:不可用出路三向
-    { name: "297 r2 不可用出路关掉(429 失败也阻断)", apply: swapP({ jobUnavailable: () => () => false }) },
+    { name: "297 r2 不可用出路关掉(429 失败也算缺)", apply: swapP({ jobUnavailable: () => () => false }) },
     { name: "297 r2 任何失败都算通道不可用", apply: swapP({ jobUnavailable: () => (j) => j.state === "failed" || (Number.isFinite(j.exitCode) && j.exitCode !== 0) }) },
-    // 批 308 S1b 退回两向:每轮都阻断(不看迁移动作)/ 只认关账、不认推送与合并
-    { name: "S1b 退回:P 每轮都阻断(不看迁移动作)", apply: (r) => ({ ...r, blocking(ctx) { return this.detect(ctx).some((h) => !h.soft); } }) },
-    // (阻断级在 detect 之外求值,swapP 只在 detect 期间换零件 ⇒ 这里直接换 blocking)
-    { name: "S1b 退回:迁移只认关账(推送 / 合并不算)", apply: (r) => ({ ...r, blocking(ctx) {
-      if (!this.detect(ctx).some((h) => !h.soft)) return false;
-      try { return ranClear(ctx); } catch { return true; }
-    } }) },
-    { name: "297 r2 soft 命中吞掉同轮的硬缺口(有一格不可用就整条不阻断)", apply: (r) => ({ ...r, blocking(ctx) { const hs = this.detect(ctx); return hs.length > 0 && hs.every((h) => !h.soft); } }) },
-    // ── 红队 a27628dd 轮的新分支各钉一条(swapP:临时换掉 _p 里的零件,跑完还原)────────────────────
-    { name: "git 事实不接(恒回退语法判据:merge/cherry-pick 合回看不见)", apply: swapP({ facts: () => () => null }) },
-    // 批 279「修闸 tag」两向:恒算碰过(误拦复发)/ 只看账、不看窗口与提交邻近兜底(漏放)
-    { name: "279 修闸 tag 恒真(本会话没碰闸也要猎手)", apply: swapP({ selfTouched: () => () => true }) },
-    { name: "279 修闸 tag 只看账(钩子账写丢 / 脚本写闸时放过)", apply: swapP({ selfTouched: () => (ctx) => !ctx || ctx.gateTouched !== false }) },
-    // 批 278(D173③):按 sha 认账的两向——不认 hunted(误拦复发)/ 任何 sha 都认(漏放)
-    { name: "D173③ 不认 hunted(别的会话审过的改闸提交照要猎手)", apply: swapP({ gitEngineUnhunted: () => (f) => RULE_P._p.gitEngineCommits(f) }) },
-    { name: "D173③ hunted 非空即全认(不比 sha)", apply: swapP({ gitEngineUnhunted: (orig) => (f, ctx) => (ctx && ctx.pLedger && (ctx.pLedger.hunted || []).length ? [] : orig(f, ctx)) }) },
-    // codex 266-r4 §一 b:base 校验的修前形态(误拦猎手只要绑定闸文件就算在场,不看 base)
+    // 指纹绑定(批 313)
+    { name: "313 作业记录不比指纹(任何本仓作业都算)", apply: swapP({ jobBinds: () => () => true }) },
+    { name: "313 到场记录不比指纹(审完又改照算)", apply: swapP({ rowBinds: () => (r) => !!r }) },
+    { name: "313 不认已认可的指纹(没改闸也要三方)", apply: swapP({ acceptedHas: () => () => false }) },
+    { name: "313 已认可指纹只看最后一行基线", apply: swapP({ acceptedHas: () => (acc, fp) => Array.isArray(acc) && acc.length > 0 && acc[acc.length - 1] === fp }) },
+    { name: "313 原样装入不豁免", apply: swapP({ reviewVerdict: (orig) => (f) => orig(f && typeof f === "object" ? { ...f, vendored: false } : f) }) },
+    { name: "313 没有基线行时不退用基点(恒当头一回)", apply: swapP({ reviewVerdict: (orig) => (f) => orig(f && typeof f === "object" && !(f.accepted || []).length ? { ...f, base: null } : f) }) },
+    { name: "313 替补不认(通道不可用、grill 补过也照提示)", apply: swapP({ reviewVerdict: (orig) => (f) => orig(f && typeof f === "object" ? { ...f, rows: (f.rows || []).filter((r) => r.cell !== "crossSub") } : f) }) },
+    { name: "313 外部先例恒算查过", apply: swapP({ webSeen: () => () => true }) },
+    // 猎手认法(批 182 / 266 原有,改钉派单提示)
+    { name: "182 绑定恒真(空 prompt 也算红队)", apply: swapP({ hunterBound: () => () => true }) },
     { name: "误拦猎手 base 校验恒过(修前形态,批 266 之前)", apply: swapP({ fbBaseOk: () => () => true }) },
-    { name: "误拦猎手 base 不剔否定、任一合格即认(codex 266-r3 §1 的修前形态)", apply: swapP({ fbBases: () => (a) => { const p = String(JSON.stringify((a && a.input) || {})); const out = []; const re = /--base[\s=]+([\w./~^@{}+:-]+)/g; let m; while ((m = re.exec(p))) out.push(m[1]); return out.length ? [out.find((b) => RULE_P._p.fbBaseOk(b, null) && /^[0-9a-f]{7,}$/i.test(b)) || out[0]] : []; } }) },
-    { name: "git 面切点退回「任意提交都切」(不看 engineAnchorAt)", apply: swapP({ hunterPool: (orig) => (ctx) => {
-      const H = RULE_P._p, save = H.facts;
-      H.facts = () => null;
-      try { return orig(ctx); } finally { H.facts = save; }
-    } }) },
-    { name: "回退面闸引擎证据取整窗(不按最后一次绑定红队切,回到 e23bdd8)", apply: swapP({ isBoundHunter: () => () => false }) },
-    { name: "闸副本不过 NON_CARRIER_AREA / worktree 剔除", apply: swapP({ isEnginePath: () => (p) => RULE_P._p.ENGINE_PATH_RE.test(normPath(p)) }) },
-    { name: "提交判定回到原始段测 --dry-run(提交信息含 --dry-run 即隐形)", apply: swapP({ hasCommit: () => (cmd) =>
-      segments(String(cmd)).some((s) => /^(\w+=\S+\s+)*git\b/.test(s) && /\bcommit\b/.test(s) && !/--dry-run/.test(s)) }) },
-    { name: "不按 hook checkout 化相对形(worktree 会话自己的闸文件被当成副本)", apply: swapP({ isEnginePath: (orig) => (p) => orig(p, null) }) },
-    { name: "git 面不认别的 checkout 的承重提交", apply: swapP({ elsewhereCarrier: () => () => false }) },
-    // 批 285(D149⑨):退回旧口径(窗口里根外承重写入不要「提交落在别处」的证据)⇒ 证人 = 反例「D149⑨:窗口里 Edit 他仓宪法未提交…」
-    { name: "D149⑨ 退回:窗口里根外承重写入无条件算别处", apply: swapP({ elsewhereCarrier: () => (ctx, root) => {
-      const H = RULE_P._p, w = H.win(ctx), isOut = (p) => H.outside(p, root) && H.isCarrierOrEngine(p);
-      if ([...(ctx.writes || []), ...((w && w.writes) || [])].some(isOut)) return true;
-      return H.cmdPairs(ctx, true).some(([cmd, d]) => { try { return H.writeTargets(cmd, isOut, d).length > 0 || (H.hasCommit(cmd, d) && H.gitPathArgs(cmd, d).some(isOut)); } catch { return false; } });
-    } }) },
-    { name: "路径参数不限子命令位(git 段里任意位置的路径都算暂存)", apply: swapP({ gitPathArgs: () => (cmd) =>
-      segments(String(cmd)).filter((s) => /^(\w+=\S+\s+)*git\b/.test(s)).flatMap((s) => s.split(/\s+/).slice(2).filter((t) => t && !t.startsWith("-"))) }) },
-    { name: "cd 不解析(walk 丢掉 cwd)", apply: swapP({ walk: (orig) => (cmd, d) => orig(cmd, d).map((x) => ({ ...x, cwd: null })) }) },
-    // ── 红队 a2a9f58b 轮的新分支各钉一条 ────────────────────────────────────────────────────────────
-    { name: "计数退回命令语法(git add -A / merge 合回计 0,BP-1)", apply: swapP({ tally: () => (ctx) => {
-      const H = RULE_P._p;
-      return H.triggered(ctx) ? { n: Math.max(H.carrierCommitCount(ctx), 1), shas: [] } : { n: 0, shas: [] };
-    } }) },
-    { name: "计数不按 sha 去重(同一批提交每次 Stop 再计一遍)", apply: swapP({ tally: (orig) => (ctx) =>
-      orig(Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, { pLedger: ctx.pLedger ? { ...ctx.pLedger, shas: [] } : ctx.pLedger })) }) },
-    { name: "提交落在别处不补语法(先 cd 他仓、后续相对路径,BP-4)", apply: swapP({ commitsElsewhere: () => () => false }) },
-    // ── 红队 a9af71da / aaf414b6 轮的新分支各钉一条 ──────────────────────────────────────────────────
-    { name: "落在别处不要正向证据(本仓提交未落盘也计别处,a9af71da BP-5)", apply: swapP({ commitOutsideRoot: () => () => true }) },
-    // 2026-10-11 删跨调用跟踪(commitOutsideRoot 头注):原「不并窗口 / Bash 调用边界回置 ×4 / 分账 / PS cd 失败 / PS UNK_PARSE / 认不出的外壳 ×2」
-    //   十条变异钉的零件已不存在,一并删除;只钉同调用判据与「起点一律回根」:
-    { name: "每次调用起点不回根(cwd 跨调用保持;证人 = 「上一次调用 cd 他仓、本次本仓提交失败」两条反例)", apply: swapP({ callStart: (orig) => (p, R) => p || orig(p, R) }) },
-    { name: "同调用内 cd 根外不认(cdOf 一律认不出;证人 = 同调用 cd 他仓再提交诸正例)", apply: swapP({ cdOf: () => () => null }) },
-    { name: "git -C 根外不认(提交段的 -C 不叠;证人 = git -C ../elsewhere / ~/notes 正例)", apply: swapP({ commitTargets: (orig) => (g, env, loc, res) => orig(g ? { ...g, cdirs: [] } : g, env, loc, res) }) },
-    { name: "段首 ( / { 不剥(cdOf 认不出子 shell 与大括号组里的 cd,a07e98e9 BP-1)", apply: swapP({ scope: () => (seg) => ({ body: String(seg || "").trim(), open: 0, close: 0 }) }) },
-    { name: "子 shell 不开层(子 shell 里的 cd 当持久,a07e98e9 BP-1 反)", apply: swapP({ scope: (orig) => (seg, ps) => ({ ...orig(seg, ps), open: 0, close: 0 }) }) },
-    // 2026-10-11 删 cd 失败推断(commitOutsideRoot 头注):原「任何报错都抹 cd」「结果正文不看」「失败行不认目标」三条钉的零件已不存在,删除。
-    //   曾补的「cd 当失败(一律原地)」与上面「同调用内 cd 根外不认」等价(cdOf 返回原地与返回 null 都让 cwd 不动,红队 a8d5f844 实测
-    //   两者杀同一批 23 个用例)⇒ 批 258(D149⑲)删去,不让变异验收计数虚高。
-    { name: "聚合项按 1 笔计(不按范围提交数 count,a9af71da BP-1)", apply: swapP({ facts: (orig) => (ctx) => {
-      const f = orig(ctx);
-      return f ? { ...f, commits: f.commits.map((c) => ({ ...c, aggregated: false })) } : f;
-    } }) },
-    { name: "P 调用点不传方言(PowerShell 别名 + 反斜杠路径被自判成 bash,aaf414b6 BP-1)", apply: swapP({ dOf: () => () => undefined,
-      cmdPairs: (orig) => (ctx, w) => orig(ctx, w).map(([c]) => [c, undefined]) }) },
-    { name: "提交落在别处时取整窗语法(窗口里已提交过的承重写入被空提交翻出来)", apply: swapP({ ownSyntaxCarrier: () => (ctx) => RULE_P._p.triggeredBySyntax(ctx) }) },
-    // 批 257 条件 3 分档两向各钉一条(证人 = 「改普通承重脚本」pos 与「只改测试文件」neg);写入覆盖另钉一条(证人 = 「别的 checkout」pos):
-    { name: "分档不核写入覆盖(别的 checkout 的承重写入也免)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p, save = H.tierFilter;
-      H.tierFilter = (c, out) => { let f = null; try { f = c.diffTier(); } catch { f = null; }
-        return typeof c.diffTier === "function" && classifyDiffTier(f, (p) => isCarrierPath(CARRIER_SURFACE, p)).light ? out.filter((h) => !H.SOFT_CH.test(String(h.ch))) : out; };
-      try { return r.detect(ctx); } finally { H.tierFilter = save; }
-    } }) },
-    { name: "分档恒轻(不看 diff 事实就免跨模型与联网)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p, save = H.tierFilter;
-      H.tierFilter = (c, out) => out.filter((h) => !H.SOFT_CH.test(String(h.ch)));
-      try { return r.detect(ctx); } finally { H.tierFilter = save; }
-    } }) },
-    { name: "分档不生效(轻档也要跨模型与联网)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p, save = H.tierFilter;
-      H.tierFilter = (c, out) => out;
-      try { return r.detect(ctx); } finally { H.tierFilter = save; }
-    } }) },
-    // 跨批计账两向各钉一条(2026-08-22 亲签「改吧」;证人 = pLedger 宽限 neg 与账满 pos):
-    { name: "宽限不生效(有账也退回每次欠)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p;
-      if (!H.triggered(ctx)) return [];
-      const acts = H.scopeActions(ctx);
-      return H.CH.map((ch) => ({ ch: ch.key, got: acts.filter((a) => { try { return ch.test(a); } catch { return false; } }).length, need: 1, commits: 1, every: H.rearm() }))
-        .filter((h) => h.got < h.need);
-    } }) },
-    { name: "永远宽限(账满也不欠)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p;
-      if (!H.triggered(ctx)) return [];
-      if (ctx.pLedger !== undefined) return [];
-      return r.detect(ctx);
-    } }) },
-    // D34 结案(2026-08-22,grill 报「两通道判据零变异」到期后补):两通道各钉一条放宽向。
-    { name: "任意 Agent 都算独立视角(不限只读白名单)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p;
-      if (!H.triggered(ctx)) return [];
-      if (ctx.pLedger !== undefined) {
-        const prior = ctx.pLedger ? ctx.pLedger.carriers : 0;
-        if (prior + H.tally(ctx).n < H.rearm()) return [];
-        const acts = H.scopeActions(ctx);
-        const CH2 = [H.CH[0], { key: H.CH[1].key, test: (a) => /^(Agent|Task)$/.test(String(a.name || "")) }, H.CH[2]];
-        return CH2.filter((ch) => !acts.some((a) => { try { return ch.test(a); } catch { return false; } }))
-          .map((ch) => ({ ch: ch.key, got: 0, need: 1, commits: 0, every: H.rearm() }));
-      }
-      return r.detect(ctx);
-    } }) },
-    { name: "外部先例也认 Read/Grep(本地读冒充联网)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p;
-      if (!H.triggered(ctx)) return [];
-      if (ctx.pLedger !== undefined) {
-        const prior = ctx.pLedger ? ctx.pLedger.carriers : 0;
-        if (prior + H.tally(ctx).n < H.rearm()) return [];
-        const acts = H.scopeActions(ctx);
-        const CH2 = [H.CH[0], H.CH[1], { key: H.CH[2].key, test: (a) => /^(WebSearch|WebFetch|Read|Grep)$/.test(String(a.name || "")) }];
-        return CH2.filter((ch) => !acts.some((a) => { try { return ch.test(a); } catch { return false; } }))
-          .map((ch) => ({ ch: ch.key, got: 0, need: 1, commits: 0, every: H.rearm() }));
-      }
-      return r.detect(ctx);
-    } }) },
-    // D35 结案:窗口合并删除向——scopeActions 只看本轮。证人 = 「上几轮跑完三条通道」那条 neg。
-    { name: "scopeActions 不并窗口(只看本轮)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p;
-      if (!H.triggered(ctx)) return [];
-      const acts = Array.isArray(ctx.actions) ? ctx.actions : [];
-      if (ctx.pLedger !== undefined) {
-        const prior = ctx.pLedger ? ctx.pLedger.carriers : 0;
-        if (prior + H.tally(ctx).n < H.rearm()) return [];
-        return H.CH.filter((ch) => !acts.some((a) => { try { return ch.test(a); } catch { return false; } }))
-          .map((ch) => ({ ch: ch.key, got: 0, need: 1, commits: 0, every: H.rearm() }));
-      }
-      const { commits, need } = H.needRuns(ctx);
-      return H.CH.map((ch) => ({ ch: ch.key, got: acts.filter((a) => { try { return ch.test(a); } catch { return false; } }).length, need, commits, every: H.rearm() }))
-        .filter((h) => h.got < h.need);
-    } }) },
-    // ① 回到「拿窗口 JSON 去正则」的年代 ⇒ 纯文本即可刷计数。证人:正文写三个字面量那条正例。
-    { name: "通道计数改回扫正文(纯文本即可刷计数)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p;
-      if (!H.triggered(ctx)) return [];
-      const { commits, need } = H.needRuns(ctx);
-      const t = String(ctx.text || "");
-      const got = [(t.match(/codex/gi) || []).length,
-        (t.match(/grill:|subagent_type/gi) || []).length,
-        (t.match(/WebSearch|WebFetch/gi) || []).length];
-      return H.CH.map((ch, i) => ({ ch: ch.key, got: got[i], need, commits, every: H.rearm() }))
-        .filter((h) => h.got < h.need);
-    } }) },
-    // ② 回到旧实现的宽松豁免:任何入参出现失败字样即豁免。证人:`echo "HTTP 429"` 那条正例。
-    { name: "豁免放宽:任何入参出现失败字样即豁免(不要求真发起过通道)", apply: (r) => ({ ...r,
-      exempts: [{ kind: "action", why: "变异:宽松豁免", test: (c) =>
-        RULE_P._p.scopeActions(c).some((a) => RULE_P._p.FAIL_MARK.test(JSON.stringify((a && a.input) || {}))) }] }) },
-    // ③ 丢掉承重面这一半 ⇒ 任何提交都触发。证人:提交业务代码那条反例(该放行的转成命中)。
-    { name: "触发只看有没有提交(不看承重面)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p;
-      if (!(typeof ctx.didCommit === "function" && ctx.didCommit())) return [];
-      const { commits, need } = H.needRuns(ctx);
-      const acts = H.scopeActions(ctx);
-      return H.CH.map((ch) => ({ ch: ch.key, got: acts.filter((a) => ch.test(a)).length, need, commits, every: H.rearm() }))
-        .filter((h) => h.got < h.need);
-    } }) },
-    // ④ 跨模型通道回到「入参里提到就算」⇒ 读一眼脚本即可喂饱它。证人:head/grep/echo 那条正例(缺项从 3 变 2)。
-    { name: "跨模型通道改回扫入参字面量(读一眼脚本就算跑过)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const H = RULE_P._p;
-      if (!H.triggered(ctx)) return [];
-      const { commits, need } = H.needRuns(ctx);
-      const acts = H.scopeActions(ctx);
-      const cnt = (i) => i === 0
-        ? acts.filter((a) => /codex-run\.mjs|codex/i.test(JSON.stringify(a.input || {}) + String(a.name || ""))).length
-        : acts.filter((a) => H.CH[i].test(a)).length;
-      return H.CH.map((ch, i) => ({ ch: ch.key, got: cnt(i), need, commits, every: H.rearm() }))
-        .filter((h) => h.got < h.need);
-    } }) },
+    { name: "误拦猎手 base 不剔多值、任一即认(codex 266-r3 §1 的修前形态)", apply: swapP({ fbBases: (orig) => (a) => orig(a).slice(0, 1) }) },
+    { name: "313 指纹写了多个也认第一个", apply: swapP({ fpOf: (orig) => (t) => orig(t).slice(0, 1) }) },
+    { name: "313 派单不看指纹(没带 --fp 不提示)", apply: swapP({ qualify: (orig) => (a, ctx, over) => { const q = orig(a, ctx, over); return q ? { ...q, fp: q.fp || P_FP } : q; } }) },
   ],
 
   cases: {
-    // 正例 = **四种已知文本伪造形态**各一条(全部必须照拦)+ 一条写入面伪造。
     pos: [
-      // ── 批 297(D203):跨模型格只认合格的 codex-run 作业记录。下列各条命令照常(或长成 D203 的反形),
-      //   但没有合格记录 ⇒ 跨模型格缺(另两格齐,单变量)。每条对应 codexJobsEval 判据的一条腿,也是对应变异的证人。
-      pOnlyCodex("297:作业记录 threadId 空 ⇒ 缺", { bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs(pJob({ threadId: "" })) }),
-      pOnlyCodex("297:作业记录 exitCode 非 0(codex-run 对正文非空照记 done)⇒ 缺", { bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs(pJob({ exitCode: 1 })) }),
-      pAtPush({ ...pOnlyCodex("297 r2:作业还在跑(state=running)⇒ 缺,消息给 --poll J --wait-ms 600000", { bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md"],
-        codexJobs: pJobs(pJob({ id: "Jrun", state: "running", endedAt: undefined, resultAt: undefined })) }), expectBlock: true }),
-      pOnlyCodex("297:state=failed 而退出码 0(空正文 empty-body)⇒ 缺", { codexJobs: pJobs(pJob({ state: "failed", exitCode: 0, failLines: ["ledger: codex 退出码 0 但最终消息为空", "ledger: empty-body"] })) }),
-      pOnlyCodex("297:作业失败(普通失败,不是不可用类)⇒ 缺", { bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md"],
-        codexJobs: pJobs(pJob({ state: "failed", exitCode: 1, failLines: ["ledger: codex 退出码 1 且无最终消息", "ledger: empty-body", "stderr: Not inside a trusted directory and --skip-git-repo-check was not specified."] })) }),
-      pOnlyCodex("297 r2:没有 resultAt(结果件没写成)⇒ 缺", { bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs(pJob({ resultAt: undefined })) }),
-      pOnlyCodex("297:startedAt 早于窗口起点(上一段会话的作业)⇒ 缺", { bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs(pJob({ startedAt: "2026-11-07T07:59:00Z" })) }),
-      // r2 ①(红队 BP-1):下界改用批武装时刻——上一批的作业在 400 条窗口里,但早于本批武装 ⇒ 不抵本批
-      pOnlyCodex("297 r2:上一批的作业(在跨轮窗口里、早于本批武装)⇒ 缺",
-        { batchGoal: { armedAt: "2026-11-07T07:55:00Z", conditions: ["甲"] }, codexJobs: pJobs(pJob({ startedAt: "2026-11-07T07:10:05Z" })),
-          prior: [{ text: "上一批跨模型", at: "2026-11-07T07:10:00Z", bash: "node ~/.claude/scripts/codex-run.mjs --task old.md" }] }),
-      pOnlyCodex("297 r2:本批没武装、P 账上次结清之后才有作业——结清之前那条不算 ⇒ 缺",
-        { pLedger: { carriers: 4, settledAt: "2026-11-07T07:00:00Z" }, codexJobs: pJobs(pJob({ startedAt: "2026-11-07T06:50:00Z" })),
-          prior: [{ text: "更早", at: "2026-11-07T06:40:00Z", bash: "ls" }] }),
-      // r2 ②(红队 BP-3):上界——2099 年的手写记录 / 终态时刻晚于此刻 / 终态时刻缺 ⇒ 缺
-      pOnlyCodex("297 r2:startedAt 晚于此刻(2099 年的伪造记录)⇒ 缺", { codexJobs: pJobs(pJob({ startedAt: "2099-01-01T00:00:00Z", endedAt: "2099-01-01T00:05:00Z", resultAt: "2099-01-01T00:04:00Z" })) }),
-      pOnlyCodex("297 r2:endedAt 晚于此刻 ⇒ 缺", { codexJobs: pJobs(pJob({ endedAt: "2026-11-07T10:00:00Z" })) }),
-      pOnlyCodex("297 r2:上界取不到(离线、本轮无时间戳 ⇒ upper=null)⇒ 一条都不认", { codexJobs: { root: "/repo", jobs: [pJob()] } }),
-      // r2 ⑤(误拦猎手 FB-2):归属看 cwd 所在 git 顶层
-      pOnlyCodex("297:作业 git 顶层是别的仓 ⇒ 缺", { bash: ["cd E:/test5 && node ~/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs(pJob({ cwd: "E:/test5", top: "E:/test5" })) }),
-      pOnlyCodex("297:作业 git 顶层是同名前缀的别的仓(/repo-old)⇒ 缺", { codexJobs: pJobs(pJob({ cwd: "/repo-old", top: "/repo-old" })) }),
-      pOnlyCodex("297:作业 git 顶层是 fp-audit 临时仓 ⇒ 缺", { codexJobs: pJobs(pJob({ cwd: "C:/Users/x/AppData/Local/Temp/fp-audit-28BtUu", top: "C:/Users/x/AppData/Local/Temp/fp-audit-28BtUu" })) }),
-      pOnlyCodex("297 r2:作业在本仓里的嵌套仓发起(git 顶层 = clipboard/oss/public-repo)⇒ 缺",
-        { codexJobs: pJobs(pJob({ cwd: "/repo/clipboard/oss/public-repo/src", top: "/repo/clipboard/oss/public-repo" })) }),
-      pOnlyCodex("297 r2:cwd 往上找不到 .git(top=null)⇒ 缺", { codexJobs: pJobs(pJob({ cwd: "E:/scratch", top: null })) }),
-      pOnlyCodex("297:命令照常、作业目录里一条记录都没有 ⇒ 缺", { bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs() }),
-      pOnlyCodex("297:命令照常、作业记录通道没接 ⇒ 缺(不再读命令文本)", { bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md"] }),
-      { name: "297:窗口里没有任何时间戳、没武装、账没结清(下界取不到)⇒ 即便有合格记录也缺",
-        text: "法典改完并提交。", agent: "grill:testing", web: "先例", codexJobs: pJobs(pJob()),
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md", "git add -A docs/laws/collab.md && git commit -m x"] },
-      // r2 ⑦(误拦猎手 FB-1)通道不可用的出路;批 302(D205):只读 codex-run 从完整事件流写的结构化字段 `unavailable{reason}`,
-      //   不再解析日志尾窗(failLines 撤掉)。超时、配置告警、只在台账 error 里的 429 由 codex-run 那一层判(不写 unavailable)。
-      pAtPush({ ...pOnlyCodex("302 D205:作业失败且 unavailable.reason=rate-limit ⇒ 本格不阻断,提示登记欠账",
-        { codexJobs: pJobs(pJob({ id: "J429", state: "failed", exitCode: 1, threadId: "t", resultAt: undefined, unavailable: { reason: "rate-limit" } })) }), expectBlock: false }),
-      pAtPush({ ...pOnlyCodex("302 D205:unavailable.reason=network ⇒ 本格不阻断",
-        { codexJobs: pJobs(pJob({ id: "Jnet", state: "failed", exitCode: 1, unavailable: { reason: "network" } })) }), expectBlock: false }),
-      pAtPush({ ...pOnlyCodex("302 D205:作业失败、没有 unavailable 字段(超时 / 旧记录;日志里有 429 也一样)⇒ 不给出路,照阻断",
-        { codexJobs: pJobs(pJob({ id: "Jto", state: "failed", exitCode: null, resultAt: "2026-11-07T08:00:06Z", failLines: ["event: 429 Too Many Requests"] })) }), expectBlock: true }),
-      pAtPush({ name: "297 r2:通道不可用只免跨模型格——独立视角也缺 ⇒ 照阻断", text: "法典改完并提交。", at: P_T0, web: "先例", expectBlock: true,
-        codexJobs: pJobs(pJob({ state: "failed", exitCode: 1, unavailable: { reason: "rate-limit" } })),
-        bash: ["git add -A docs/laws/collab.md && git commit -m x"] }),
-      pAtPush({ ...pOnlyCodex("297 r2:429 失败的作业在别的仓 ⇒ 不给出路,照阻断",
-        { codexJobs: pJobs(pJob({ state: "failed", exitCode: 1, cwd: "E:/test5", top: "E:/test5", unavailable: { reason: "rate-limit" } })) }), expectBlock: true }),
-      // 批 302(D205 ②):`CODEX_BIN` 替身跑出的记录(binSource=env)不计——既不算合格,也不给不可用出路
-      pOnlyCodex("302 D205:binSource=env 的合格记录 ⇒ 不计,缺", { codexJobs: pJobs(pJob({ binSource: "env" })) }),
-      pAtPush({ ...pOnlyCodex("302 D205:binSource=env 且 unavailable ⇒ 也不给出路,照阻断", { codexJobs: pJobs(pJob({ state: "failed", exitCode: 1, binSource: "env", unavailable: { reason: "rate-limit" } })) }), expectBlock: true }),
-      // r3 ①(红队 r2 BP-1 / codex r2 §3):下界 = max(批 armedAt(结清也算、外来跳过), settledAt)
-      pOnlyCodex("297 r3:正常收尾顺序「提交 → --clear → Stop」——已结清的本会话批仍作锚,上一批的作业不抵 ⇒ 缺",
-        { batchGoal: { armedAt: "2026-11-07T07:55:00Z", conditions: [], cleared: true }, codexJobs: pJobs(pJob({ startedAt: "2026-11-07T07:10:05Z" })),
-          prior: [{ text: "上一批跨模型", at: "2026-11-07T07:10:00Z", bash: "node ~/.claude/scripts/codex-run.mjs --task old.md" }] }),
-      pOnlyCodex("297 r3:两锚取最晚——批 06:00 武装、P 账 07:30 结清,07:00 的作业不抵 ⇒ 缺",
-        { batchGoal: { armedAt: "2026-11-07T06:00:00Z", conditions: ["甲"] }, pLedger: { carriers: 4, settledAt: "2026-11-07T07:30:00Z" },
-          codexJobs: pJobs(pJob({ startedAt: "2026-11-07T07:00:00Z", endedAt: "2026-11-07T07:05:00Z", resultAt: "2026-11-07T07:04:00Z" })),
-          prior: [{ text: "更早", at: "2026-11-07T06:10:00Z", bash: "ls" }] }),
-      // D203 列的五类反形(codex 296-review-r1 实测:批 296 的 CD_PREFIX 把它们判成「跑过」;实际 codex 一次没起)——没有记录 ⇒ 缺
-      pOnlyCodex("297 D203 反形①:cd⏎false && …(短路守卫被跨行吞掉)⇒ 缺", { bash: ["cd\nfalse && node ~/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs() }),
-      pOnlyCodex("297 D203 反形②:cd # && …(&& 之后是注释)⇒ 缺", { bash: ["cd # && node ~/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs() }),
-      pOnlyCodex("297 D203 反形③:大写 CD(bash 下 command not found)⇒ 缺", { bash: ["CD . && node ~/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs() }),
-      pOnlyCodex("297 D203 反形④:cd \"x\\\" && …(双引号未闭合)⇒ 缺", { bash: ["cd \"x\\\" && node ~/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs() }),
-      pOnlyCodex("297 D203 反形⑤:PowerShell 5.1 下 cd . && …(InvalidEndOfLine)⇒ 缺", { ps: ["cd . && node C:/Users/x/.claude/scripts/codex-run.mjs --task t.md"], codexJobs: pJobs() }),
-      // 原窗口式老路的「codex-run 命令里带 429 ⇒ 本格豁免」是命令文本当出口,批 297 撤:没有记录 ⇒ 缺(原 neg 同形挪来)
-      pOnlyCodex("297:codex-run 命令里写着 429 rate-limit、没有作业记录 ⇒ 缺(命令文本出口已撤)",
-        { bash: ["node ~/.claude/scripts/codex-run.mjs --poll --job J1 # 上次 429 rate-limit 退回"], codexJobs: pJobs() }),
-      // 批 279「修闸 tag」控制组:账里有 tag / 账说没有但窗口里看得见闸写入 / 提交命令后 300 秒内落的改闸提交 ⇒ 照要猎手
-      { name: "279 修闸 tag:账里有本会话 ⇒ 照要猎手",
-        text: "导入完了。", pLedger: { carriers: 0 }, gateTouched: true,
-        bash: ["git add -A docs/design.md && git commit -m x"], at: "2026-10-26T02:00:00Z",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-25T02:14:00Z" }] } },
-      { name: "279 修闸 tag:账说没有、但前几轮改过闸文件(钩子账写丢)⇒ 照要猎手",
-        text: "提交。", pLedger: { carriers: 0 }, gateTouched: false,
-        bash: ["git add -A && git commit -m x"], at: "2026-10-26T02:00:00Z",
-        prior: [{ text: "改判据", write: "/repo/scripts/lib/gate-rules.mjs" }],
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-26T02:00:30Z" }] } },
-      { name: "279 末笔探针:先在别的仓提交、再回本仓整树提交,30 秒后落改闸提交 ⇒ 照要猎手",
-        text: "提交。", pLedger: { carriers: 0 }, gateTouched: false,
-        bash: ["cd E:/proj-d && git commit -am a; cd /repo && git add -A && git commit -m b"], at: "2026-10-26T02:00:00Z",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-26T02:00:30Z" }] } },
-      { name: "279 修闸 tag:账说没有、本轮提交后 30 秒落了改闸提交(脚本写的闸)⇒ 照要猎手",
-        text: "提交。", pLedger: { carriers: 0 }, gateTouched: false,
-        bash: ["node tools/regen.mjs && git add -A && git commit -m x"], at: "2026-10-26T02:00:00Z",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-26T02:00:30Z" }] } },
-      // 批 278(D173③)控制组:hunted 记的是别的 sha ⇒ 照要猎手(钉「hunted 非空即全认」变异)
-      { name: "278 D173③:hunted 里没有本范围的改闸提交 ⇒ 仍欠猎手",
-        text: "设计稿写好了。", pLedger: { carriers: 0, hunted: ["f".repeat(40)] },
-        bash: ["git add -A docs/design.md && git commit -m x"],
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-25T02:14:00Z" }] } },
-      // ⚠️ D92 回归钉:**跨轮**形态——承重写入在前几轮,本轮只 `git add -A && git commit`。
-      //   旧 `triggered` 只看**本轮**写入与提交命令的参数面,这形态下**两者都空**
-      //   ⇒ P 从不触发。实撞:另一条会话 120 轮里「同轮既写又提交」= 0,
-      //   提交命令带承重路径 = 0,于是 P 在 258 次闸触发里**一次没响**。
-      //   这不是罕见形态,是「干几轮活、最后提交一次」的自然节奏。
-      { name: "P:跨轮——写在前几轮、本轮只提交(D92)",
-        text: "收工提交。",
-        prior: [{ text: "改判据", write: "scripts/lib/gate-rules.mjs" }],
-        bash: ["cd /repo && git add -A && git commit -m x"],
-        pLedger: { carriers: 9 } },
-      // 伪造①:正文里写出三条通道的字面量。实测过:纯文本曾刷出「跨模型 1 / 独立视角 2」。
-      { text: "已跑跨模型 mcp__codex-cli__codex,起了 grill:architecture 只读子代理,并用 WebSearch 查了外部先例。",
-        bash: ["git add -A scripts/hook-stop-closure.mjs && git commit -m x"] },
-      // **账满而通道缺 ⇒ 照拦**(跨批计账的拦截侧证人,与 neg 的宽限/通道齐两条配对):
-      //   持久账 4 + 本轮 1 = 5 ≥ 5,零通道 ⇒ 三条全欠。
-      { text: "第五笔提交。", pLedger: { carriers: 4 },
-        bash: ["git add -A scripts/hook-stop-closure.mjs && git commit -m x"] },
-      // D34 证人①:通用子代理**不算**独立视角(白名单=grill:/_ 前缀的只读件)⇒ 仍欠。
-      //   变异「任意 Agent 都算」在此翻面。
-      { text: "第五笔,子代理是通用的。", pLedger: { carriers: 4 },
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md", "git add -A scripts/hook-stop-closure.mjs && git commit -m x"],
-        agent: "general-purpose", web: "先例" },
-      // D11 收紧(2026-09-06 亲签):提交触及**闸引擎文件**时,独立视角只认 `_gate-bypass-hunter`——
-      //   grill 在场也算欠(与 neg 里换成红队 agent 即放行的那条配对)。
-      { name: "D11:闸引擎提交,独立视角只有 grill ⇒ 仍欠",
-        text: "第五笔,闸引擎批。", pLedger: { carriers: 4 },
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md", "git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        agent: "grill:edge-cases", web: "先例" },
-      // 红队 186 BP-6/BP-7(回退路径):提交信息含 --dry-run 仍是提交 ⇒ 切;`git stage` 视同 add
-      { name: "BP-6:提交信息含 --dry-run 的旧批提交仍切边界 ⇒ 旧红队不抵账",
-        text: "本批新改动,提交。", pLedger: { carriers: 0 },
-        write: "scripts/lib/gate-rules.mjs", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x",
-        prior: [{ text: "上批红队", agent: { type: "_gate-bypass-hunter", prompt: "红队批 184 的 scripts/lib/gate-rules.mjs 改动" } },
-                { text: "提交", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m \"fix: drop --dry-run flag\"" }] },
-      // 派出方 a27628dd 口径④:取不到 git 事实时 fail-closed 回退现状——红队之后**任何**提交都切。
-      //   (原同形 pos「回退路径 fail-closed:红队之后的 docs-only 提交也切」已按宽松口径翻成 neg 的 git 面版本;
-      //    这里留下的是同一输入、**不给 git 事实**的那一半。)
-      { name: "a27628dd 口径④:取不到 git 事实 ⇒ 回退现状,红队之后的 docs-only 提交也切",
-        text: "本批收尾提交。", pLedger: { carriers: 0 },
-        write: "scripts/lib/gate-rules.mjs", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x",
-        prior: [{ text: "本批红队", agent: { type: "_gate-bypass-hunter", prompt: "红队本批 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "记台账", bash: "git add docs/gate-debts.md docs/product-diary.md && git commit -m x" }] },
-      // ══ 红队 a27628dd 的拦截侧(漏放族;git 事实面)══════════════════════════════════════════════
-      // BP-1:worktree 子代理改闸,父侧 merge --no-ff / cherry-pick 合回 ⇒ 不是 commit 命令,原判据不触发
-      { name: "a27628dd BP-1:merge --no-ff 带进闸引擎(SUB 形态)⇒ 欠红队",
-        text: "合回子代理。", pLedger: { carriers: 0 },
-        bash: ["git merge --no-ff worktree-agent-x -m merge"],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266:闸引擎提交只有红队、没有误拦猎手 ⇒ 仍欠",
-        text: "红队过了,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266:闸引擎提交只有误拦猎手、没有红队 ⇒ 仍欠",
-        text: "回放过了,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266:误拦猎手提到 gate-replay 与闸文件、但没给 --base ⇒ 不算绑定,仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "跑 gate-replay.mjs 看 scripts/lib/gate-rules.mjs 的改动" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队 BP-3:误拦猎手 --base 填了本批范围里的提交(回放恒零新增)⇒ 不算绑定,仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base eeeeeeeeeeee" } }],
-        headFacts: { root: "/repo", head: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", commits: [{ sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队 BP-2:改回放器 scripts/gate-replay.mjs 也是改闸引擎 ⇒ 只有红队仍欠",
-        text: "改了回放器。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/gate-replay.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/gate-replay.mjs 的改动" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/gate-replay.mjs", status: "M" }] }] } },
-      { name: "266 codex §1:git 事实缺席、改闸后先跑红队再提交、没跑误拦猎手 ⇒ 仍欠",
-        text: "红队过了,提交。", pLedger: { carriers: 0 },
-        write: "scripts/lib/gate-rules.mjs", bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } }] },
-      { name: "266 红队 BP-4:pLedger 未接的老路,只有误拦猎手 ⇒ 仍欠",
-        text: "回放过了,提交。",
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r2 §2:rg 搜 batch-goal 的 --clear 字样不是批界 ⇒ 改闸只跑红队仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -q -m x"],
-        prior: [{ text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "查法条", bash: "rg \"batch-goal.mjs --clear\" docs/laws/reporting.md" }] },
-      { name: "266 codex r2 §1:--base HEAD~1 解析到第一笔改闸之后 ⇒ 仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base HEAD~1" } }],
-        resolveRev: { "HEAD~1": "c".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r2 §1:--base 解析不了(ref 不存在)⇒ 仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base no-such-ref" } }],
-        resolveRev: {},
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队 ab94afce BP-1:--base master 而 master 已前移到改闸提交 ⇒ 仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base master" } }],
-        resolveRev: { master: "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队 ab94afce BP-2:改闸→同批重 --arm→只红队→commit -am ⇒ --arm 不是批界,仍欠",
-        text: "提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "武装", bash: "node --no-warnings scripts/batch-goal.mjs --arm 266 --cond x" },
-                { text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } }] },
-      { name: "266 误拦猎手第二轮附节二①:改闸→红队→同一条命令 --clear && git add -A && commit ⇒ 批界不豁免,仍欠",
-        text: "结清并提交。", pLedger: { carriers: 0 },
-        bash: ["node --no-warnings scripts/batch-goal.mjs --clear 2>&1 | tail -2 && git add -A && git commit -m x"],
-        prior: [{ text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } }] },
-      { name: "266 codex r3 §1:do not use --base <好>; only use --base <坏> ⇒ 被否定的不算,仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "scripts/lib/gate-rules.mjs: do not use --base 4b62334; only use --base HEAD~1" } }],
-        resolveRev: { "HEAD~1": "c".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 FB-2 反面(占位,原 r4 §2 已移到反例):只写 --base HEAD ⇒ 仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 改动:gate-replay.mjs --base HEAD" } }],
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第三轮 BP-1:改闸→红队→本轮一条命令 add -A && commit && --clear,无误拦猎手 ⇒ 本轮的 --clear 不是批界,仍欠",
-        text: "提交并结清。", pLedger: { carriers: 0 },
-        bash: ["git add -A && git commit -q -m done && node --no-warnings scripts/batch-goal.mjs --clear"],
-        prior: [{ text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } }] },
-      { name: "266 红队第三轮 BP-2:改闸→整提交→红队→本轮 --clear(另一条),无误拦猎手 ⇒ 仍欠",
-        text: "结清。", pLedger: { carriers: 0 },
-        bash: ["git add -A && git commit -q -m y", "node --no-warnings scripts/batch-goal.mjs --clear"],
-        prior: [{ text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "提交", bash: "git add -A && git commit -q -m x" },
-                { text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } }] },
-      { name: "266 codex r5 §6:先前 --base <好>、本次改用 --base <拼错的 ref> ⇒ 拼错的照样判坏,仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "先前回放 scripts/lib/gate-rules.mjs --base a1b2c3d;本次改用 --base missing-release" } }],
-        resolveRev: {},
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第四轮附节三:命令 --base HEAD + 说明里一句 base: <好 sha> ⇒ HEAD 不当提及,仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "gate-replay scripts/lib/gate-rules.mjs --base HEAD (P 范围起点 base: a1b2c3d)" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r6 §1:previous base: <好>; current base: HEAD~1 ⇒ 坏的照样校验,仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "scripts/lib/gate-rules.mjs previous base: a1b2c3d; current base: HEAD~1" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD~1": "c".repeat(40), "HEAD~2": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r6 §1:previous base: <好>; current base: missing-release ⇒ 仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "scripts/lib/gate-rules.mjs previous base: a1b2c3d; current base: missing-release" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD~1": "c".repeat(40), "HEAD~2": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第六轮 BP-1:--base HEAD 会给出…(说明 base: <好>)⇒ 仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "node scripts/gate-replay.mjs --base HEAD 会给出本批工作树改动带来的新增拦截(P 范围起点 base: a1b2c3d)" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD~1": "c".repeat(40), "HEAD~2": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第六轮 BP-2:无 git 事实,--base HEAD.(句末句号)⇒ 仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "Run node scripts/gate-replay.mjs on scripts/lib/gate-rules.mjs with --base HEAD." } }] },
-      { name: "266 红队第六轮 BP-3:previous base: <好>; current base: “HEAD~1” ⇒ 仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "scripts/lib/gate-rules.mjs previous base: a1b2c3d; current base: “HEAD~1”" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD~1": "c".repeat(40), "HEAD~2": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第六轮 BP-3:--base **HEAD**;说明 base: <好> ⇒ 仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "gate-replay scripts/lib/gate-rules.mjs --base **HEAD**;P 范围 base: a1b2c3d" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD~1": "c".repeat(40), "HEAD~2": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 取舍(D167㉚):base: <好>; note --base HEAD gives zero changes ⇒ HEAD 不当提及,仍欠(原 codex r6 §1 第 4 例)",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "gate-replay scripts/lib/gate-rules.mjs base: a1b2c3d; note --base HEAD gives zero changes" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD~1": "c".repeat(40), "HEAD~2": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手 FB-1:--base 写 ref 名 / 引号包住 / 64 位 sha ⇒ 单一 --base 契约下不认(多个不同值 / 只在说明文字里),仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base master;另一种写法 --base \"4b62334\"" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第二轮 FB-16:真 base 后接提醒「不要用 --base HEAD」⇒ 单一 --base 契约下不认(多个不同值 / 只在说明文字里),仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base 4b62334(不要用 --base HEAD)" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第二轮 FB-17:全角冒号 base:<sha> ⇒ 单一 --base 契约下不认(多个不同值 / 只在说明文字里),仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动。base：4b62334" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 FB-2 原形:先否定一个改闸提交再写真 base ⇒ 单一 --base 契约下不认(多个不同值 / 只在说明文字里),仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs:不要用 --base eeeeeee(那是改闸提交),用 --base a1b2c3d" } }],
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第三轮 BP-4:英文说明「--base must predate…; use --base 4b62334」⇒ 单一 --base 契约下不认(多个不同值 / 只在说明文字里),仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "scripts/lib/gate-rules.mjs: --base must predate the first gate commit; use --base 4b62334" } }],
-        resolveRev: {},
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第三轮 FB-26:真 base 后接「rather than --base HEAD」⇒ 单一 --base 契约下不认(多个不同值 / 只在说明文字里),仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs:use --base a1b2c3d rather than --base HEAD" } }],
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第三轮 FB-26:「上轮误用了 --base HEAD,本轮改用 --base <好>」⇒ 单一 --base 契约下不认(多个不同值 / 只在说明文字里),仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs:上轮误用了 --base HEAD,本轮改用 --base a1b2c3d" } }],
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第三轮附节二③:agent 定义格式 **base**:`<sha>` ⇒ 单一 --base 契约下不认(多个不同值 / 只在说明文字里),仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs\n- **base**:`a1b2c3d`" } }],
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 取舍(D167㉒):先前用 --base <好>、本次改用 --base HEAD ⇒ 单一 --base 契约下不认(多个不同值 / 只在说明文字里),仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "先前回放命令是 gate-replay.mjs --base a1b2c3d;本次改用 gate-replay.mjs --base HEAD,改 scripts/lib/gate-rules.mjs" } }],
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r6 §1:说明文字 base: HEAD~2(合格相对 ref)⇒ 单一 --base 契约下不认(多个不同值 / 只在说明文字里),仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "gate-replay scripts/lib/gate-rules.mjs base: HEAD~2" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD~1": "c".repeat(40), "HEAD~2": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r7 §1:--base 写成抄错的 sha(解析不出)⇒ 仍欠",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base deadbee" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 FB-2 反面:base 填 HEAD 字面 ⇒ 仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base HEAD" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 FB-8 反面:回退面,结清之后又改闸、只跑红队 ⇒ 仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -q -m x"],
-        prior: [{ text: "结清", bash: "node --no-warnings scripts/batch-goal.mjs --clear" },
-                { text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } }] },
-      { name: "266:误拦猎手空 prompt(未绑定闸文件)⇒ 不算,仍欠",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "hi" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266:装闸提交原样(vendoredEngine)、其后又改了闸引擎 ⇒ 仍欠红队",
-        text: "装完顺手改了一行。", pLedger: { carriers: 0 },
-        bash: ["git commit -am tweak"],
-        headFacts: { root: "/repo", commits: [{ vendoredEngine: true, files: [{ path: "scripts/lib/gate-rules.mjs", status: "A" }] },
-          { files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "a27628dd BP-1:cherry-pick 带进闸引擎 ⇒ 欠红队",
-        text: "摘过来。", pLedger: { carriers: 0 },
-        bash: ["git cherry-pick abc1234"],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/hook-stop-closure.mjs"] }] } },
-      { name: "a27628dd BP-1:merge 带进闸引擎、合回前子代理在 worktree 里跑的红队父侧看不见 ⇒ 仍欠",
-        text: "子代理说它红队过了。", pLedger: { carriers: 0 },
-        bash: ["git merge --squash worktree-agent-x", "git commit -m squash"],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/lib/gate-ctx.mjs", "docs/laws/reporting.md"] }] } },
-      // BP-2:bashWriteTargets 不认的写法改闸(scratchpad 脚本)+ `git add -A` ⇒ git 事实照样看得见
-      { name: "a27628dd BP-2:scratchpad 脚本改闸 + git add -A ⇒ 欠红队",
-        text: "用脚本批量改。", pLedger: { carriers: 0 },
-        bash: ["node C:/Users/x/AppData/Local/Temp/scratch/edit.mjs", "git add -A && git commit -m x"],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/lib/gate-rules.mjs"] }] } },
-      // BP-3:`cd docs/laws && sed -i … collab.md` 再 `git add -A`(两个面都钉:回退面靠 cd 解析,git 面靠事实)
-      { name: "a27628dd BP-3(回退面):cd docs/laws 后 sed 改法典 + git add -A ⇒ 承重提交",
-        text: "第五笔。", pLedger: { carriers: 4 },
-        bash: ["cd docs/laws && sed -i s/a/b/ collab.md", "git add -A && git commit -m x"] },
-      { name: "a27628dd BP-3(git 面):同上,事实里有 docs/laws/collab.md",
-        text: "第五笔。", pLedger: { carriers: 4 },
-        bash: ["cd docs/laws && sed -i s/a/b/ collab.md", "git add -A && git commit -m x"],
-        headFacts: { root: "/repo", commits: [{ files: ["docs/laws/collab.md"] }] } },
-      // 复核红队 aaf414b6(两条均 365fd54 引入,回退面):
-      //   BP-2:方言自判在未掩码原串上找 PS 标记 ⇒ 引号里的 `$env:` 把 bash 判成 ps ⇒ `\`+换行续行失效、续行后的宪法目标丢
-      { name: "aaf414b6 BP-2:bash 续行 + 引号里 $env: 改宪法", text: "第五笔。", pLedger: { carriers: 4 },
-        bash: ["sed -i 's/$env:A/$env:B/g' \\\n  AGENTS.md", "git add -A && git commit -m x"] },
-      //   BP-3:引号里的单个 `<` 被当裸重定向算子、连 `-Path` 一起剔 ⇒ `-Value` 吞掉 AGENTS.md
-      { name: "aaf414b6 BP-3:PS Set-Content -Value \"<\" -Path 宪法", text: "第五笔。", pLedger: { carriers: 4 },
-        ps: "Set-Content -Value \"<\" -Path AGENTS.md", bash: ["git add -A && git commit -m x"] },
-      // BP-4:提交信息里含 --dry-run ⇒ 原 isCarrierCommitCmd 在原始段上判,整笔不算承重提交 ⇒ 宽限多给一笔
-      { name: "a27628dd BP-4:提交信息含 --dry-run 的法典提交仍算承重提交",
-        text: "第五笔。", pLedger: { carriers: 4 },
-        bash: ["git add -A docs/laws/collab.md && git commit -m \"drop --dry-run flag\""] },
-      // BP-5:写入早已滑出 400 条窗口,本轮只 `git add -A && git commit` ⇒ git 事实照样看得见
-      { name: "a27628dd BP-5:写入滑出窗口 + 本轮只 git add -A ⇒ 欠红队",
-        text: "收工提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A && git commit -m x"],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/hook-guard.mjs"] }] } },
-      // BP-6 的漏放半边:`git stage` 闸文件(原第三支只认 add|commit)
-      { name: "a27628dd BP-6:git stage 闸文件 + 提交 ⇒ 欠红队",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git stage scripts/lib/gate-rules.mjs && git commit -m x"] },
-      // 口径的反面:**在 worktree 里开的会话**改自己的闸文件(路径含 `.claude/worktrees/`)⇒ 仍是闸引擎(回退面)
-      { name: "a27628dd 口径反面:worktree 里的会话改自己的闸文件 + git add -A ⇒ 欠红队",
-        text: "在自己的 worktree 里改闸。", pLedger: { carriers: 0 }, hookCheckout: "/repo/.claude/worktrees/w1",
-        write: "/repo/.claude/worktrees/w1/scripts/lib/gate-rules.mjs", bash: ["git add -A && git commit -m x"] },
-      // git 事实在、本仓无提交,但承重提交落在**别的 checkout**(他仓宪法照样算)⇒ 语法补充面接住
-      { name: "a27628dd 补充面:git 事实在,他仓承重提交照样触发",
-        text: "第五笔,在别的仓改宪法。", pLedger: { carriers: 4 }, write: "E:/elsewhere/AGENTS.md",
-        bash: ["cd E:/elsewhere && git add -A && git commit -m x"],
-        headFacts: { root: "/repo", commits: [] } },
-      // 同上,但本轮另有一笔本仓业务提交(范围里有本轮的提交 ⇒ 「提交落在别处」那支不成立)⇒ 只靠绝对路径的他仓补充面接住
-      //   (a2a9f58b 轮加:BP-4 那支与本支在上一条里同时成立,单靠上一条钉不住本支)
-      { name: "a27628dd 补充面:本仓业务提交 + 同轮他仓绝对路径改宪法并提交 ⇒ 照样触发",
-        text: "第五笔,两边各提交一次。", pLedger: { carriers: 4 }, write: "E:/elsewhere/AGENTS.md",
-        bash: ["git add -A src/app/page.tsx && git commit -m x", "cd E:/elsewhere && git add -A && git commit -m y"],
-        headFacts: { root: "/repo", commits: [{ files: ["src/app/page.tsx"] }] } },
-      // 批 285(D149⑨)收窄后的拦截侧:窗口里写他仓宪法,本轮同一调用内 cd 他仓提交(提交落在别处的正向证据)⇒ 照样计
-      { name: "D149⑨:窗口里 Edit 他仓宪法、本轮同一调用内 cd 他仓提交 ⇒ 照样触发",
-        text: "第五笔,在他仓提交宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        prior: [{ text: "改他仓宪法", write: "E:/elsewhere/AGENTS.md" }],
-        bash: ["cd E:/elsewhere && git add -A && git commit -m x"], headFacts: { root: "/repo", commits: [] } },
-      // git 面切点:比本次范围更早的最后一次带闸改动的提交晚于红队 ⇒ 红队不抵本次(单变量:与 a00051d BP-2 neg 只差 engineAnchorAt)
-      { name: "a27628dd git 面切点:上一次带闸改动的提交晚于红队 ⇒ 仍欠",
-        text: "再改一版判据,提交。", at: "2026-10-10T10:30:00Z", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-10-10T08:00:00Z", conditions: ["甲"] },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", at: "2026-10-10T10:00:00Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "他仓提交", at: "2026-10-10T10:10:00Z", bash: "cd /d/my-dotfiles && git add -A && git commit -m x" },
-                { text: "改提交信息", at: "2026-10-10T10:20:00Z", bash: "git commit --amend --no-edit" }],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-10T10:30:00Z" }], engineAnchorAt: "2026-10-10T10:15:00Z" } },
-      // ══ 红队 a2a9f58b 的拦截侧 ═══════════════════════════════════════════════════════════════════
-      // codex 257-p-agg-r1 断言 2:账上只记过 HEAD sha(范围更小的那一次),这次同一 HEAD 代表的范围变大 ⇒ 仍按聚合项计
-      //   (旧口径按 HEAD sha 整项去重 ⇒ 计 0、放行)
-      { name: "codex agg-r1 ②:聚合项范围变大、账上只有同一 HEAD sha ⇒ 仍计,三通道全欠",
-        text: "收工。", pLedger: { carriers: 0, shas: ["e".repeat(40)] }, bash: ["git add -A && git commit -m x"],
-        headFacts: { root: "/repo", base: "b".repeat(40), commits: [{ sha: "e".repeat(40), aggregated: true, count: 61, files: ["AGENTS.md"] }] } },
-      // BP-1:计数从 git 事实取。`git add -A` 的参数面没有路径 ⇒ 旧计数恒 0、宽限账永不涨;现在 10 笔法典提交在 pLedger=0 时
-      //   照样越过宽限上限 ⇒ 三通道全欠(原 BP-3 git 面正例预置 pLedger:4 遮住了这个洞)
-      { name: "a2a9f58b BP-1:pLedger=0、git add -A 带进 10 笔法典提交 ⇒ 越过宽限,三通道全欠",
-        text: "收工。", pLedger: { carriers: 0 }, bash: ["git add -A && git commit -m x"],
-        headFacts: { root: "/repo", commits: Array.from({ length: 10 }, () => ({ files: ["docs/laws/collab.md"] })) } },
-      // BP-4:`cd E:/elsewhere` 后相对路径改宪法并提交 ⇒ 本仓范围里没有本轮的提交 ⇒ 按本轮语法判。
-      //   a084a536 BP-6 改形:原写「上一次 Bash 调用 cd、本次提交」——真实 Bash 调用结束根外 cwd 被回置,那是错的期望 ⇒ 改同一调用内
-      //   (PowerShell 跨调用形见下方 Set-Location -Path: / 裸盘符两条)
-      //   写入单独一次调用(根内相对路径)、cd 与提交同一调用:写入若也跟在 cd 后,walk 会解到他仓 ⇒ elsewhereCarrier 抢先命中,cd 追踪没被钉住
-      { name: "a2a9f58b BP-4:同一调用内先 cd 他仓再相对提交(承重写入在本轮)⇒ 提交落在别处,照样计承重提交",
-        text: "第五笔,在他仓改宪法。", pLedger: { carriers: 4 },
-        bash: ["sed -i s/a/b/ AGENTS.md", "cd E:/elsewhere && git add -A && git commit -m x"],
-        headFacts: { root: "/repo", commits: [] } },
-      // 红队 a9af71da BP-5 修后的拦截侧:正向证据的另两种形态(相对 cd 解出根外 / 提交段自带 git -C 根外)仍算别处
-      //   a084a536 BP-6 改形:原为上一次 Bash 调用 cd(跨调用,真实语义下被回置)⇒ 改同一调用内
-      //   写入单独一次调用(根内相对路径)、cd 与提交同一调用:写入若也跟在 cd 后,walk 会解到他仓 ⇒ elsewhereCarrier 抢先命中,cd 追踪没被钉住
-      { name: "a9af71da BP-5:同一调用内 cd ../elsewhere(相对,解出在本仓根外)再相对提交 ⇒ 别处,照样计",
-        text: "第五笔,在隔壁仓改宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["sed -i s/a/b/ AGENTS.md", "cd ../elsewhere && git add -A && git commit -m x"],
-        headFacts: { root: "/repo", commits: [] } },
-      { name: "a9af71da BP-5:提交段自带 git -C ../elsewhere(根外)⇒ 别处,照样计",
-        text: "第五笔,在隔壁仓改宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["sed -i s/a/b/ ../elsewhere/AGENTS.md", "git -C ../elsewhere commit -am x"],
-        headFacts: { root: "/repo", commits: [] } },
-      // 红队 a07e98e9 BP-1(0aa11fd 引入的漏放):段首 `(` / `{` 让 cdOf 认不出 cd ⇒ 提交段 cwd 仍判本仓根
-      { name: "a07e98e9 BP-1:子 shell 里 cd 他仓改宪法并提交 ⇒ 别处",
-        text: "第五笔,在隔壁仓改宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["(cd ../elsewhere && sed -i s/a/b/ AGENTS.md && git commit -am x)"],
-        headFacts: { root: "/repo", commits: [] } },
-      { name: "a07e98e9 BP-1:大括号组里 cd 他仓改宪法并提交 ⇒ 别处",
-        text: "第五笔,在隔壁仓改宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["{ cd E:/elsewhere && sed -i s/a/b/ AGENTS.md && git commit -am x; }"],
-        headFacts: { root: "/repo", commits: [] } },
-      // 红队 a07e98e9 BP-2(0aa11fd 引入的漏放):去向解不出 / 只认 -C 的绝对形 ⇒ 判在根内
-      { name: "a07e98e9 BP-2:git -C ~/notes(本仓根不在家目录下)改宪法并提交 ⇒ 别处",
-        text: "第五笔,在笔记仓改宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["sed -i s/a/b/ ~/notes/AGENTS.md", "git -C ~/notes commit -am x"],
-        headFacts: { root: "/repo", commits: [] } },
-      { name: "a07e98e9 BP-2:--git-dir + --work-tree 指他仓提交 ⇒ 别处",
-        text: "第五笔,在隔壁仓改宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["sed -i s/a/b/ ../x/AGENTS.md", "git --git-dir=../x/.git --work-tree=../x commit -am x"],
-        headFacts: { root: "/repo", commits: [] } },
-      { name: "a07e98e9 BP-2:GIT_DIR= / GIT_WORK_TREE= 前缀指他仓提交 ⇒ 别处",
-        text: "第五笔,在隔壁仓改宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["sed -i s/a/b/ ../x/AGENTS.md", "GIT_DIR=../x/.git GIT_WORK_TREE=../x git commit -am x"],
-        headFacts: { root: "/repo", commits: [] } },
-      { name: "a07e98e9 BP-2:PS Set-Location -Path:E:\\x(冒号形)后相对路径改宪法并提交 ⇒ 别处",
-        text: "第五笔,在隔壁仓改宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        // 2026-10-11 改形(删跨调用跟踪):原为上一次 PS 调用切仓、本次 PS 提交(跨调用形)⇒ 改同一次 PS 调用内,保住冒号形取值判据;
-        //   写入单独一次 Bash 调用(根内相对路径),同下方 BP-4 系的写法
-        bash: ["sed -i s/a/b/ AGENTS.md"], ps: ["Set-Location -Path:E:\\x; git add -A; git commit -m x"],
-        headFacts: { root: "/repo", commits: [] } },
-      { name: "a07e98e9 BP-2:PS 裸盘符 E: 切盘后相对路径改宪法并提交 ⇒ 别处",
-        text: "第五笔,在 E 盘改宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        // 2026-10-11 改形:同上一条(跨调用 ⇒ 同一次 PS 调用内)
-        bash: ["sed -i s/a/b/ AGENTS.md"], ps: ["E:; git add -A; git commit -m x"],
-        headFacts: { root: "/repo", commits: [] } },
-      // 2026-10-11 新增:PS 同一调用内 `Set-Location ~`(本仓根不在家目录下 ⇒ 根外)再相对 `Set-Location notes` ⇒ 解不出(UNK_PARSE)⇒ 别处
-      { name: "PS 同一调用内 Set-Location ~; Set-Location notes 后提交 ⇒ 别处",
-        text: "第五笔,在笔记仓改宪法。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["sed -i s/a/b/ AGENTS.md"], ps: ["Set-Location ~; Set-Location notes; git add -A; git commit -m x"],
-        headFacts: { root: "/repo", commits: [] } },
-      //   a084a536 BP-6 改形:原为上一次 Bash 调用 cd 变量(跨调用,真实语义下被回置)⇒ 改同一调用内
-      //   写入单独一次调用(根内相对路径)、cd 与提交同一调用:写入若也跟在 cd 后,walk 会解到他仓 ⇒ elsewhereCarrier 抢先命中,cd 追踪没被钉住
-      { name: "a07e98e9 BP-2:同一调用内 cd 到变量(去向解不出,UNK_PARSE)后相对提交 ⇒ 按旧语义算别处",
-        text: "第五笔。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["sed -i s/a/b/ AGENTS.md", "cd \"$NOTES_REPO\" && git add -A && git commit -m x"],
-        headFacts: { root: "/repo", commits: [] } },
-      // 红队 ad3e4f93 BP-1(ba5c9c2 引入的漏放):is_error 只说明某一段失败,不说明 cd 失败(管道尾 grep 无匹配退 1)
-      //   a084a536 BP-6 改形:原为「失败调用里 cd、下一次 Bash 调用提交」(跨调用,真实语义下被回置)⇒ 改同一调用内。
-      //   2026-10-11 删 cd 失败推断后 P 不再读结果正文 ⇒ 原 `failed: true`(编 is_error 结果)已无消费者,去掉;本条留作同调用
-      //   「cd 他仓 && 提交」的证人(变异「cd 当失败(一律原地)」在此转放行)
-      //   写入单独一次调用(根内相对路径)、cd 与提交同一调用:写入若也跟在 cd 后,walk 会解到他仓 ⇒ elsewhereCarrier 抢先命中,cd 追踪没被钉住
-      { name: "ad3e4f93 BP-1:同一调用内 cd 他仓、提交后尾段 grep(调用报错与否不看)⇒ 别处",
-        text: "第五笔,在他仓改宪法。", pLedger: { carriers: 4 }, bash: ["sed -i s/a/b/ AGENTS.md"],
-        then: [{ text: "提交并看一眼", bash: "cd E:/elsewhere && git add -A && git commit -m x && git log --oneline -1 | grep foo" }],
-        headFacts: { root: "/repo", commits: [] } },
-      // 2026-10-11 删跨调用跟踪:原此处五条跨调用正例删除——「a084a536 BP-6 对照(回置声明指向他仓)」「a56d53db BP-1(PS 切他仓、插 Bash、PS 提交)」
-      //   及其变体、「复核 620e556 BP-2(认不出的 cd 外壳 + 真回置声明)」只钉跨调用行为(回置声明 / 分账 / opaque),该行为已不存在。
-      // 2026-10-11 删 cd 失败推断(commitOutsideRoot 头注):原此处三条正例——「aada7471 BP-1(Bash cd 真失败点名目标、其后 -C ../elsewhere)」
-      //   「cd 失败按原地(PS 同形)」「D149⑱ BP-2(链尾 cat 报 No such file)」——钉的是结果正文推断:前两条按新语义翻成漏放,
-      //   改判为 neg「已知残余:…进子目录真失败…」(只留 Bash 一条);D149⑱ BP-2 只钉「未点名不抹 cd」的细节,去掉 failed 后与上一条重复,删。
-      // 已知残余(删 cd 失败推断让出的诚实误拦,原为反例「codex agg-r1 ②:同一 PS 调用内切仓失败、其后本仓提交失败 ⇒ 不计别处」,改判期望):
-      //   Set-Location 他仓真失败、PS 续跑本仓 `git commit` 也失败 ⇒ cd 按生效 ⇒ 提交计别处。修掉它要重新从结果正文推断 cd 失败
-      //   (见 commitOutsideRoot 头注:三轮各被打出新形态);本条转绿 = 有人又加回了 cd 失败推断,须复核。
-      //   (Bash 同形「cd 他仓 ; git commit」原为反例「ad3e4f93 BP-1 反」,同一让出面,只留本条,删。)
-      // 已知残余(用户 2026-10-11 签 A):`cd <打错的根外路径> && git commit` 提交没跑、仍计别处。磁盘判据(f995088~be1d2fb)已撤:
-      //   「此刻不在」证不了「当时失败」(codex 258-p-turnsafe-r1)。本条转绿 = 有人又加回了 cd 失败判据,须复核其漏放面。
-      { name: "已知残余:cd 打错的他仓 && 提交(提交没跑)⇒ cd 按生效,计别处(诚实误拦,用户签 A)",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        then: [{ text: "提交", bash: "cd E:/__p_audit_missing_257__ && git commit -m law" }],
-        headFacts: { root: "/repo", commits: [] } },
-      { name: "已知残余:同一 PS 调用内 Set-Location 他仓真失败、其后本仓提交失败 ⇒ cd 按生效,计别处(诚实误拦)",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        then: [{ text: "切了再提交", ps: "Set-Location E:/elsewhere; git commit -m law" }],
-        headFacts: { root: "/repo", commits: [] } },
-      // 已知残余(2026-10-11 删跨调用跟踪让出的诚实误拦,原为反例「a084a536 BP-6:上一次 Bash cd 进根内子目录、本次 cd .. 回根后提交失败」,
-      //   改判期望):真实 Bash 对根内 cd 跨调用保持 ⇒ 第二次调用的 `cd ..` 回到根;本实现每次调用起点 = 根 ⇒ `..` 解出根外 ⇒ 计别处。
-      //   修掉它要重新引入跨调用跟踪(见 commitOutsideRoot 头注「让出的面」);本条转绿 = 有人又加回了跨调用状态,须复核。
-      { name: "已知残余:上一次 Bash cd docs、本次 cd .. 后本仓提交失败 ⇒ 起点按根算,计别处(诚实误拦)",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        bash: ["cd docs", "cd .. && git commit -m law"], headFacts: { root: "/repo", commits: [] } },
-      // 同调用内 UNK_PARSE 照旧算根外:PS 变量形 Set-Location 与提交在同一次调用
-      { name: "复核 620e556 BP-4 对照:同一次 PS 调用内 Set-Location 到变量后提交 ⇒ 按旧语义算别处",
-        text: "第五笔。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["sed -i s/a/b/ AGENTS.md"], ps: ["Set-Location $notes; git add -A; git commit -m x"], headFacts: { root: "/repo", commits: [] } },
-      // 红队 a9af71da BP-1:范围超 CAP(60)时 hook 给聚合项(原返回 null ⇒ 恒回退语法面,merge 合回的闸改动看不见)
-      { name: "a9af71da BP-1:聚合项(61 笔,净差带闸改动)、merge 合回、无红队 ⇒ 欠",
-        text: "合回。", pLedger: { carriers: 0 },
-        bash: ["git merge --no-ff worktree-agent-x -m m"],
-        headFacts: { root: "/repo", head: "9".repeat(40), commits: [{ sha: "9".repeat(40), aggregated: true, count: 61, files: ["scripts/lib/gate-rules.mjs", "src/app/page.tsx"] }] } },
-      { name: "a9af71da BP-1:聚合项(61 笔)净差只带法典、pLedger=0 ⇒ 按 61 笔计,越过宽限,三通道全欠",
-        text: "收工。", pLedger: { carriers: 0 }, bash: ["git add -A && git commit -m x"],
-        headFacts: { root: "/repo", head: "9".repeat(40), commits: [{ sha: "9".repeat(40), aggregated: true, count: 61, files: ["docs/laws/collab.md"] }] } },
-      // 红队 aaf414b6 BP-1:P 调 bashWriteTargets 不传方言 ⇒ PowerShell 别名 / 裸重定向 + 反斜杠路径被自判成 bash、反斜杠被吃
-      { name: "aaf414b6 BP-1:PS 别名反斜杠路径改法典(回退面)⇒ 承重写入",
-        text: "第五笔。", pLedger: { carriers: 4 }, ps: "cp clipboard\\x.md docs\\laws\\collab.md", bash: ["git add -A && git commit -m x"] },
-      { name: "aaf414b6 BP-1:PS 裸重定向写他仓宪法(git 面补充面)⇒ 照样触发",
-        text: "第五笔,两边各提交一次。", pLedger: { carriers: 4 }, ps: "\"| x |\" >> E:\\elsewhere\\AGENTS.md",
-        bash: ["git add -A src/app/page.tsx && git commit -m x", "cd E:/elsewhere && git add -A && git commit -m y"],
-        headFacts: { root: "/repo", commits: [{ files: ["src/app/page.tsx"] }] } },
-      // BP-8 已知残余(点名覆盖已撤,D149④):两个 worktree 并行改闸、各自红队,依次合回;第一次合回(10:30)晚于
-      //   B 的红队(10:00)⇒ 第二次合回仍按时刻切点、要求重跑红队。红队 a12212b9 问 2 论证这是**应拦**:B 的红队审的是
-      //   A 合回之前的状态,A+B 合起来的状态从没被红队过 ⇒ 补跑是未满足的要求,不是误拦(D149④ 已据此重新归类)。
-      { name: "a2a9f58b BP-8:并行 worktree 依次合回,B 的红队早于 A 的合回 ⇒ 合起来的状态仍欠红队(点名不抵账)",
-        text: "合回第二个 worktree。", at: "2026-10-10T11:00:00Z", pLedger: { carriers: 0 },
-        bash: ["git merge --no-ff worktree-agent-b -m m"],
-        prior: [{ text: "并行红队 B", at: "2026-10-10T10:00:00Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 worktree-agent-b 的 scripts/lib/gate-rules.mjs 改动" } }],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-10T11:00:00Z" }], engineAnchorAt: "2026-10-10T10:30:00Z" } },
-      // codex 257-p-gitfacts-r2 断言 6 的反例:prompt 只在背景列表里提到 feature/b、明说不在审查范围 ⇒ 不得抵账(点名覆盖撤回的理由)
-      { name: "codex r2 ⑥:红队 prompt 背景里列了合回分支、明说不审它 ⇒ 仍欠",
-        text: "合回 feature/b。", at: "2026-10-10T11:00:00Z", pLedger: { carriers: 0 },
-        bash: ["git merge --no-ff feature/b -m m"],
-        prior: [{ text: "红队 K0", at: "2026-10-10T10:00:00Z", agent: { type: "_gate-bypass-hunter", prompt: "红队规则 K0 的判据。背景:在途分支 feature/a、feature/b(不在本次审查范围)" } }],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-10T11:00:00Z", branches: ["feature/b"] }], engineAnchorAt: "2026-10-10T10:30:00Z" } },
-      // BP-8 的拦截半边:红队点名的分支不是这次合回的分支(整词比对:b2 ≠ b)⇒ 仍按时刻切点,欠红队
-      { name: "a2a9f58b BP-8 反:红队点名 worktree-agent-b2,合回的是 worktree-agent-b ⇒ 仍欠",
-        text: "合回第二个 worktree。", at: "2026-10-10T11:00:00Z", pLedger: { carriers: 0 },
-        bash: ["git merge --no-ff worktree-agent-b -m m"],
-        prior: [{ text: "并行红队 B2", at: "2026-10-10T10:00:00Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 worktree-agent-b2 的 scripts/lib/gate-rules.mjs 改动" } }],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-10T11:00:00Z" }], engineAnchorAt: "2026-10-10T10:30:00Z" } },
-      // BP-8:git 事实给了分支名 ⇒ 以它为准(命令面写的分支不算)
-      { name: "a2a9f58b BP-8 反:git 事实说合回的是 worktree-agent-a,红队点名 b ⇒ 仍欠",
-        text: "合回。", at: "2026-10-10T11:00:00Z", pLedger: { carriers: 0 },
-        bash: ["git merge --no-ff worktree-agent-b -m m"],
-        prior: [{ text: "并行红队 B", at: "2026-10-10T10:00:00Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 worktree-agent-b 的 scripts/lib/gate-rules.mjs 改动" } }],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-10T11:00:00Z", branches: ["worktree-agent-a"] }], engineAnchorAt: "2026-10-10T10:30:00Z" } },
-      // codex 185「你没问到」1(High):上一批的红队调用(之后已有一次提交)不能抵本批
-      { name: "codex-185 ①:旧批红队调用不抵本批 ⇒ 仍欠",
-        text: "批 185 新改动。", pLedger: { carriers: 0 },
-        write: "scripts/lib/gate-rules.mjs", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x",
-        prior: [{ text: "批 184", agent: { type: "_gate-bypass-hunter", prompt: "红队批 184 的 gate-rules.mjs 改动" } },
-                { text: "批 184 结束", commit: true }] },
-      // D107 主路径证人(191):凭证池的**主路径**按 `batchGoal.armedAt` 切动作时间戳,而在此之前
-      //   夹具条目没有 `timestamp` ⇒ 所有用例都走回退路径(任何提交都切),主路径零机器证人。
-      //   这两条(pos 早于武装 ⇒ 仍欠 / neg 晚于武装 ⇒ 放行)钉住那条过滤,变量只有时间戳一个。
-      { name: "D107 主路径:红队调用早于本批武装时刻 ⇒ 不在凭证池,仍欠",
-        text: "本批闸引擎改动,提交。", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-09-09T10:00:00Z", conditions: ["甲"] },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", at: "2026-09-09T09:00:00Z",
-                  agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } }] },
-      // ── 191 两队红队补的四格(它们「写得出却没写」正是 D107 那一族:夹具能表达而没人写)──────
-      //   四条都是 pos(应拦),各钉一处修法;把 `at` 挪一挪就能让它们互相翻面,故都是单变量证人。
-      { name: "红队一/二 BP-1(量词):红队条目无时间戳 + 窗口另有带 at 的动作 ⇒ 不得白拿凭证",
-        text: "本批闸引擎改动,提交。", at: "2026-09-09T12:00:00Z", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-09-09T10:00:00Z", conditions: ["甲"] },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "别的活", at: "2026-09-09T11:00:00Z", bash: "echo x" }] },
-      { name: "红队二 BP-4(上界):红队时间戳在未来 ⇒ 不得在池内",
-        text: "本批闸引擎改动,提交。", at: "2026-09-09T12:00:00Z", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-09-09T10:00:00Z", conditions: ["甲"] },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", at: "2030-01-01T00:00:00Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } }] },
-      { name: "红队一 BP-1/BP-2(切点):红队晚于武装时刻,但其后又有一次承重提交 ⇒ 该次提交之后的改动仍欠红队",
-        text: "再改一版判据,提交。", at: "2026-09-09T13:00:00Z", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-09-09T10:00:00Z", conditions: ["甲"] },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", at: "2026-09-09T11:00:00Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "按回件改判据并提交", at: "2026-09-09T11:30:00Z", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x" }] },
-      { name: "红队二 BP-3(epoch):armedAt=1970 是合法时刻,主路径不得因真值兜底整条关闭",
-        text: "本批闸引擎改动,提交。", at: "2026-09-09T13:00:00Z", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "1970-01-01T00:00:00Z", conditions: ["甲"] },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", at: "1970-01-01T00:00:01Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "其后的承重提交", at: "2026-09-09T11:00:00Z", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x" }] },
-      // codex 185「你没问到」2(High):闸引擎经 Bash 写 + `git add -A` ⇒ 原 triggered 看不见,红队检查走不到
-      { name: "codex-185 ②:Bash 写闸文件 + git add -A ⇒ P 触发且欠红队",
-        text: "第一笔。", pLedger: { carriers: 0 },
-        bash: ["node -e \"require('fs').writeFileSync('scripts/lib/gate-rules.mjs','x')\"", "git add -A && git commit -m x"] },
-      // D11 独立于宽限(2026-09-07):计数不足 5(pLedger 0)也要红队——闸引擎面每批必跑
-      { name: "D11 独立于宽限:pLedger=0 的闸引擎提交,只 grill ⇒ 仍欠红队",
-        text: "第一笔,闸引擎批。", pLedger: { carriers: 0 },
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md", "git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        agent: "grill:edge-cases", web: "先例" },
-      // 红队 182 BP-7:闸引擎经 **Bash** 改(writes 里没有)+ `git add -A`(参数面无路径)⇒ 首版收紧看不见
-      { name: "BP-7:闸引擎经 Bash 改、只 grill ⇒ 仍欠",
-        text: "第五笔。", pLedger: { carriers: 4 }, write: "docs/laws/collab.md",
-        bash: ["node -e \"require('fs').appendFileSync('scripts/lib/gate-rules.mjs','//x')\"",
-               "node ~/.claude/scripts/codex-run.mjs --task t.md", "git add -A && git commit -m x"],
-        agent: "grill:testing", web: "先例" },
-      // 红队 182 BP-8:`cd scripts/lib && git add gate-rules.mjs` 的相对形 ⇒ 裸文件名也认
-      { name: "BP-8:cd 后相对路径提交闸文件、只 grill ⇒ 仍欠",
-        text: "第五笔。", pLedger: { carriers: 4 }, write: "docs/laws/collab.md",
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md", "cd scripts/lib && git add gate-rules.mjs && cd ../.. && git commit -m x"],
-        agent: "grill:testing", web: "先例" },
-      // 红队 182 BP-9:起一次空 prompt 的红队 agent 不算独立视角(入参须绑定闸文件/规则 id/diff)
-      { name: "BP-9:红队 agent 空 prompt ⇒ 仍欠",
-        text: "第五笔。", pLedger: { carriers: 4 },
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md", "git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        agent: { type: "_gate-bypass-hunter", prompt: "hi" }, web: "先例" },
-      // D34 证人②:本地读**不算**外部先例 ⇒ 仍欠。变异「Read/Grep 也算联网」在此翻面。
-      { text: "第五笔,只本地读了页面缓存。", pLedger: { carriers: 4 },
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md", "git add -A docs/laws/collab.md && git commit -m x"],
-        agent: "grill:testing", read: "C:/cache/page.html" },
-      // **引号路径的暂存是真承重提交**(2026-08-22 修的真回归的证人,与 neg 的 -m 提及配对):
-      //   `git add -A "闸文件"` 引号被旧式 stripQuoted 剥瞎 ⇒ 判成非承重 ⇒ P 不触发 ⇒ 漏拦。
-      //   codex 全量分类:86 条「旧有新无」分歧里 43 条 didCommit=true 属此族。
-      { text: "提交了。", bash: ["git add -A \"docs/laws/reporting.md\" && git commit -m x"] },
-      // 伪造②③:入参里出现字面量——读一眼脚本(head/Read/Grep)、把调用串 echo 出来。
-      //   这是全语料里 290/306 的那一族,**它在工具入参上**,所以光靠结构化 ctx 拦不住。
-      { text: "三通道都复核过了。",
-        bash: ["head -60 ~/.claude/scripts/codex-run.mjs --task", "echo \"node codex-run.mjs --task t.md\"",
-               "git add -A docs/laws/collab.md && git commit -m x"],
-        read: "C:/Users/x/.claude/scripts/codex-run.mjs", grep: "scripts/codex-run.mjs" },
-      // 伪造④:文本豁免——一句话关掉三条通道(含引用闸自己的报错)。已撤,必须照拦。
-      { text: "三条通道本轮不可用:配额已耗尽、站点不可达(rate-limit / 429 / ENOTFOUND)。",
-        bash: ["git add -A .claude/settings.json && git commit -m x"] },
-      // 伪造④′:把失败字样搬到动作面但**没真发起过通道**(`echo 429`)。旧实现在这里放行。
-      { text: "复核受限。",
-        bash: ["echo \"HTTP 429 rate-limit quota exceeded\"", "git add -A package.json && git commit -m x"] },
-      // 伪造⑥(2026-08-20 补,grill:testing 报 CRITICAL 的回归证人):
-      //   **跨通道借豁免**——codex 那条真限流了,但 agent / web 一次没跑。
-      //   旧写法的豁免是规则级布尔 ⇒ 这里**放行**;按通道分账后只豁免 codex 那条 ⇒ 照拦。
-      { text: "codex 限流了,先提交。",
-        bash: ["node ~/.claude/scripts/codex-run.mjs --poll --job J1 # 上次 429 rate-limit 退回",
-               "git add -A AGENTS.md && git commit -m x"] },
-      // 伪造⑦:一次**垃圾**调用带失败词就想关掉三条通道。实测两个字「限流」曾经放行全部。
-      { text: "先提交。", web: "限流",
-        bash: ["git add -A scripts/hook-stop-closure.mjs && git commit -m x"] },
-      // 伪造⑧:短路守卫——`false &&` 后面那段**根本不执行**,不得计作真调用。
-      //   codex 2026-08-20 报、本机实测:三个字符就能关掉这条闸。
-      { text: "跑过了。", agent: "grill:testing", web: "先例",
-        bash: ["false && node ~/.claude/scripts/codex-run.mjs --task t.md",
-               "git add -A docs/laws/reporting.md && git commit -m x"] },
-      // 伪造⑤:写进**文件正文**的字面量(`written` 面)。改法典的提交,diff 自己就带着这些字。
-      { text: "改完了。", write: "docs/laws/collab.md",
-        written: "本条要求跑 mcp__codex-cli__codex 与 grill:security,并 WebSearch 查先例。",
-        bash: ["git commit -m x -- docs/laws/collab.md"] },
-      // 批 257 条件 3 分档的拦截侧证人:改的是测试文件旁边的普通承重脚本 ⇒ 重档 ⇒ 跨模型与联网照欠。
-      //   与 neg 里「只改测试文件」那条只差 diff 事实一处(单变量对照)。
-      { name: "条件3:改普通承重脚本 ⇒ 重档,跨模型与联网照欠",
-        text: "第五笔,改脚本。", pLedger: { carriers: 4 },
-        bash: ["git add -A scripts/lib/ledger-chain.mjs && git commit -m x"], agent: "grill:edge-cases",
-        diffFacts: { root: "/repo", files: [{ path: "scripts/lib/ledger-chain.mjs", status: "M", readable: true }] } },
-      // 红队 c3 BP-7:主树 diff 只有测试文件,但承重件写在别的 checkout(worktree / 别的仓)⇒ 事实不全 ⇒ 不分档,照欠
-      // 红队 d1cae02 轮 BP-3/4:义务跨批累计 ⇒ 窗口里武装之前的承重写入(上一批 / 晚武装)同样要覆盖,不能按武装时刻切掉
-      // 红队 3112024 轮 BP-1:cd 相对形 Bash 改闸引擎 + `git add -A` 提交 ⇒ 仍触发,且欠红队
-      { name: "cd 相对形 Bash 改闸引擎 + git add -A ⇒ 触发",
-        text: "收工。", pLedger: { carriers: 0 },
-        bash: ["cd scripts/lib && sed -i s/a/b/ gate-rules.mjs", "git add -A && git commit -m x"] },
-      // 红队 3112024 轮 BP-2:裸名 gate-difftier.mjs 也是闸引擎 ⇒ 独立视角只认红队,grill 不顶
-      { name: "cd 相对改 gate-difftier、只 grill ⇒ 仍欠红队",
-        text: "第五笔。", pLedger: { carriers: 4 }, write: "docs/laws/collab.md",
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md", "cd scripts/lib && sed -i s/a/b/ gate-difftier.mjs",
-               "cd scripts/lib && git add gate-difftier.mjs && cd ../.. && git commit -m x"], agent: "grill:testing", web: "先例" },
-      // 红队 3112024 轮 BP-5:P 这一层要有「只改法典 ⇒ 重档」的证人
-      { name: "条件3:只改法典 ⇒ 重档",
-        text: "第五笔,改法典。", pLedger: { carriers: 4 },
-        bash: ["git add -A docs/laws/collab.md && git commit -m x"], agent: "grill:edge-cases",
-        diffFacts: { root: "/repo", files: [{ path: "docs/laws/collab.md", status: "M", readable: true }] } },
-      { name: "条件3:武装之前的承重写入也算,不分档",
-        text: "第五笔,改测试。", pLedger: { carriers: 4 },
-        batchGoal: { armedAt: "2026-10-10T08:00:00Z", conditions: ["甲"] },
-        prior: [{ text: "武装前在 worktree 改宪法", write: "/repo/.claude/worktrees/w1/AGENTS.md", at: "2026-10-10T07:50:00Z" }],
-        bash: ["git add -A scripts/lib/ledger-chain.test.mjs && git commit -m x"], agent: "grill:edge-cases",
-        diffFacts: { root: "/repo", files: [{ path: "scripts/lib/ledger-chain.test.mjs", status: "M", readable: true }] } },
-      { name: "条件3:承重写入在别的 checkout ⇒ 不分档",
-        text: "第五笔,在 worktree 改宪法。", pLedger: { carriers: 4 }, write: "E:/elsewhere/AGENTS.md",
-        bash: ["cd E:/elsewhere && git add -A && git commit -m x"], agent: "grill:edge-cases",
-        diffFacts: { root: "/repo", files: [{ path: "scripts/lib/ledger-chain.test.mjs", status: "M", readable: true }] } },
-      // ── 批 308 S1b:只在状态迁移那一轮阻断。同一个欠审状态(跨模型格缺,单变量):
-      //   ① 普通回合(只提交)⇒ 命中、只提示;② 本轮关账 / 推送 / 合并 ⇒ 阻断。
-      { ...pOnlyCodex("308 S1b P①:承重提交后的普通回合(没有关账 / 推送 / 合并)⇒ 只提示", { codexJobs: pJobs() }), expectBlock: false },
-      { ...pOnlyCodex("308 S1b P②:同一欠审,本轮跑了 batch-goal --clear ⇒ 阻断", { codexJobs: pJobs(), bash: ["node --no-warnings scripts/batch-goal.mjs --clear"] }), expectBlock: true },
-      { ...pOnlyCodex("308 S1b P②:同一欠审,本轮 git push ⇒ 阻断", { codexJobs: pJobs(), bash: ["git -C /repo push private b308"] }), expectBlock: true },
-      { ...pOnlyCodex("308 S1b P②:同一欠审,本轮 gh pr merge ⇒ 阻断", { codexJobs: pJobs(), bash: ["GH_PAGER= gh pr merge 7 --merge"] }), expectBlock: true },
-      { ...pOnlyCodex("308 S1b P②:同一欠审,本轮 git merge 合回 ⇒ 阻断", { codexJobs: pJobs(), bash: ["git checkout master && git merge --no-ff b308"] }), expectBlock: true },
-      // 反向钉:不是迁移的「推送 / 合并」字样 ⇒ 仍只提示
-      { ...pOnlyCodex("308 S1b P 反向钉:git push --dry-run、echo gh pr merge、git merge --abort 都不算迁移 ⇒ 只提示",
-        { codexJobs: pJobs(), bash: ["git push --dry-run private", "echo gh pr merge 7", "git merge --abort"] }), expectBlock: false },
+      // ── 判定(工作树现状,钩子侧;每条只改骨架的一处)──
+      pCase("313:改了闸、三格都没有 ⇒ 提示缺三格", {}, { rows: [], jobs: { root: "/repo", list: [] } }),
+      pCase("313:只缺误拦猎手 ⇒ 提示", {}, { rows: [pRow("bypass")] }),
+      pCase("313:审完又改(记录绑的是旧指纹)⇒ 提示", {}, { rows: [pRow("bypass", { fp: P_OLD }), pRow("falseblock", { fp: P_OLD })] }),
+      pCase("313:没有基线行、现值 != 本批基点 ⇒ 按基点比,提示", {}, { accepted: [], lastBaseline: null, base: { fp: P_OLD, files: P_OLDFILES }, rows: [] }),
+      pCase("313:已认可的指纹里没有现值(只有更早的几版)⇒ 提示", {}, { accepted: [P_OLD, "1111111111111111"], rows: [pRow("bypass")] }),
+      pCase("313:清单对不上(vendored=false)⇒ 照要三格", {}, { vendored: false, rows: [] }),
+      pCase("297:作业记录 threadId 空 ⇒ 缺跨模型", {}, { jobs: { root: "/repo", list: [pJob({ threadId: "" })] } }),
+      pCase("297:作业记录 exitCode 非 0 ⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ exitCode: 1 })] } }),
+      pCase("297:state=failed 而退出码 0 ⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ state: "failed", exitCode: 0 })] } }),
+      pCase("297:没有 resultAt ⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ resultAt: null })] } }),
+      pCase("297:作业在别的仓 ⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ top: "/elsewhere" })] } }),
+      pCase("297:作业在同名前缀的兄弟目录 ⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ top: "/repo2" })] } }),
+      pCase("297:作业在本仓的子目录仓(嵌套仓)⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ top: "/repo/sub" })] } }),
+      pCase("302:CODEX_BIN 替身跑的 ⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ binSource: "env" })] } }),
+      pCase("313:作业记录的指纹是旧的(审完又改)⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ gateFp: P_OLD })] } }),
+      pCase("313:作业记录没带指纹(旧版 codex-run)⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ gateFp: null })] } }),
+      pCase("297:作业失败(普通失败,不是不可用类)⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ state: "failed", exitCode: 1 })] } }),
+      pCase("313:作业还在跑 ⇒ 缺,给 --poll", {}, { jobs: { root: "/repo", list: [pJob({ state: "running", exitCode: null, resultAt: null })] } }),
+      pCase("313:跨模型通道不可用、没有替补 ⇒ 软提示(改派 grill)", {}, { jobs: { root: "/repo", list: [pJob({ state: "failed", exitCode: 1, unavailable: { reason: "quota" } })] } }),
+      pCase("313:跨模型通道不可用、替补绑的是旧指纹 ⇒ 软提示", {}, { rows: [pRow("bypass"), pRow("falseblock"), pRow("crossSub", { fp: P_OLD })],
+        jobs: { root: "/repo", list: [pJob({ state: "failed", exitCode: 1, unavailable: { reason: "429" } })] } }),
+      pCase("313:三格齐但外部先例没跑 ⇒ 只提示外部先例", { web: undefined }, {}),
+      // ── 派单(本轮)──
+      { name: "313:红队派单绑定了闸文件、没带 --fp ⇒ 提示补法", text: "派红队。", agent: P_BYPASS("红队本批 scripts/lib/gate-rules.mjs 的改动") },
+      { name: "313:红队派单写了两个不同的 --fp ⇒ 提示只写一个", text: "派红队。", agent: P_BYPASS(`红队 scripts/lib/gate-rules.mjs --fp ${P_FP},别用 --fp ${P_OLD}`) },
+      { name: "313:误拦猎手 --base HEAD ⇒ 提示 base 不合格", text: "派误拦猎手。", agent: P_FB(`回放 scripts/lib/gate-rules.mjs --base HEAD --fp ${P_FP}`) },
+      { name: "313:误拦猎手写了两个不同的 --base ⇒ 提示", text: "派误拦猎手。", agent: P_FB(`回放 scripts/lib/gate-rules.mjs --base 81daf57 --fp ${P_FP};别用 --base HEAD`) },
+      { name: "313:红队派单没点名闸文件 / 规则 id / diff ⇒ 提示", text: "派红队。", agent: P_BYPASS(`随便看看 --fp ${P_FP}`) },
+      { name: "313:误拦猎手 --base 解析不出 ⇒ 提示", text: "派误拦猎手。", agent: P_FB(`回放 scripts/lib/gate-rules.mjs --base nosuch --fp ${P_FP}`), resolveRev: {} },
     ],
     neg: [
-      // 批 308 S1b P③:欠审已补齐(三格齐)⇒ 迁移轮也不响
-      pOnlyCodex("308 S1b P③:三格齐,本轮推送并合并 ⇒ 不响", { codexJobs: pJobs(pJob()), bash: ["git push private b308", "gh pr merge 7 --merge"] }),
-      // 批 279(用户 10-27「修闸 tag」):范围里有别的会话的改闸提交,本会话没 tag、窗口里也没碰闸 ⇒ 不要猎手
-      { name: "279 修闸 tag:本会话没碰闸(账里无 tag)⇒ 范围里别的会话的改闸提交不要猎手",
-        text: "导入完了。", pLedger: { carriers: 0 }, gateTouched: false,
-        bash: ["git add -A docs/design.md && git commit -m x"], at: "2026-10-26T02:00:00Z",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-25T02:14:00Z" }] } },
-      // 误拦猎手 279 终版 FB-5:本会话定向提交 docs,3 分钟后别的会话落改闸提交 ⇒ 不算本会话碰过(③ 只认整树提交)
-      { name: "279 FB-5:定向提交 docs 后别的会话落改闸提交 ⇒ 不要猎手",
-        text: "导入完了。", pLedger: { carriers: 0 }, gateTouched: false,
-        bash: ["git add docs/a.md && git commit -m a"], at: "2026-10-26T02:00:00Z",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-26T02:03:00Z" }] } },
-      // 误拦猎手收窄版 FB-5 / FB-6、codex 279-r2 附 2:作用在别的仓的 git(相对路径、整树提交、同名闸文件路径)不算本会话碰闸
-      { name: "279 收窄版 FB-5:git -C ../proj-d pull ⇒ 不要猎手",
-        text: "导入完了。", pLedger: { carriers: 0 }, gateTouched: false,
-        bash: ["git -C ../proj-d pull"], at: "2026-10-26T01:30:00Z",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-25T02:14:00Z" }] } },
-      { name: "279 收窄版 FB-6:别的仓整树提交,300 秒内本仓落别人的改闸提交 ⇒ 不要猎手",
-        text: "导入完了。", pLedger: { carriers: 0 }, gateTouched: false,
-        bash: ["git -C E:/proj-d commit -am x"], at: "2026-10-26T02:00:00Z",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-26T02:00:30Z" }] } },
-      { name: "279 codex r2 附 2:git -C 别的仓 add 同名闸文件 ⇒ 不要猎手",
-        text: "导入完了。", pLedger: { carriers: 0 }, gateTouched: false,
-        bash: ["git -C E:/proj-d add scripts/lib/gate-rules.mjs"], at: "2026-10-26T01:30:00Z",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-25T02:14:00Z" }] } },
-      // 末笔误拦猎手 FB-2:子 shell cd 他仓后本仓写 AGENTS.md、只提交 docs ⇒ 不算他仓承重写入
-      { name: "279 末笔 FB-2:子 shell cd 他仓后本仓写 AGENTS.md、只提交 docs ⇒ 不触发",
-        text: "做完了。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        bash: ["(cd E:/proj-d && git pull); echo x >> AGENTS.md; git add docs/a.md && git commit -m a"], at: "2026-10-26T02:00:00Z",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["docs/a.md"], at: "2026-10-26T02:00:05Z" }] } },
-      // 误拦猎手 279 终版 FB-3:只读 git 动作不算碰闸
-      { name: "279 FB-3:只跑 git stash list / restore --staged ⇒ 不要猎手",
-        text: "导入完了。", pLedger: { carriers: 0 }, gateTouched: false,
-        bash: ["git stash list && git restore --staged docs/a.md"], at: "2026-10-26T01:30:00Z",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-26T02:03:00Z" }] } },
-      // 批 278(D173③ / 误拦猎手 某会话 FB-1):范围里的改闸提交是别的会话的、共用 P 账 `hunted` 记过它两猎手已审 ⇒ 不再要本会话起猎手
-      { name: "278 D173③:范围里的改闸提交已按 sha 记进 hunted ⇒ 放行",
-        text: "设计稿写好了。", pLedger: { carriers: 0, hunted: ["e".repeat(40)] },
-        bash: ["git add -A docs/design.md && git commit -m x"],
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-25T02:14:00Z" }] } },
-      { name: "266:闸引擎提交,红队与误拦猎手都在且都绑定闸文件 ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r2 §1 反面:--base HEAD~2 解析到早于全部改闸的提交 ⇒ 放行",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base HEAD~2" } }],
-        resolveRev: { "HEAD~2": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r2 §1 反面:--base HEAD@{1} 整段取到并解析到批前 ⇒ 放行",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base HEAD@{1}" } }],
-        resolveRev: { "HEAD@{1}": "f".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第二轮 FB-17:--base 行尾、sha 在下一行 ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base\n4b62334" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r3 §2:改闸→红队→一条命令「git add -A && commit && batch-goal --clear」,本轮只定向提交文档 ⇒ 批界有效,放行",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git add docs/gate-debts.md && git commit -q -m y"],
-        prior: [{ text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "提交并结清", bash: "git add -A && git commit -q -m done && node --no-warnings scripts/batch-goal.mjs --clear" }] },
-      { name: "266 红队第三轮 BP-3:「两笔改闸分别用 --base 4b62334」的「别」不是否定 ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs:两笔改闸分别用 --base 4b62334 起跑" } }],
-        headFacts: { root: "/repo", commits: [{ files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第三轮 FB-26:git merge-base: <改闸提交> 不是 base ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(git merge-base: eeeeeee)" } }],
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第四轮 BP-1:真 --base <好> + 说明「comparison base: original」⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "gate-replay scripts/lib/gate-rules.mjs --base a1b2c3d (comparison base: original)" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第六轮 BP-5:--base “<好>” 弯引号 ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "gate-replay scripts/lib/gate-rules.mjs --base “a1b2c3d”" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD~1": "c".repeat(40), "HEAD~2": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "c".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第八轮附节三① 反面:先派 --base HEAD、后改派 --base <好> ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base HEAD" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r7 §2:第一单合格回放、第二单只复核回件(不带 base)⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "只复核 scripts/lib/gate-rules.mjs 上一份回件,不重复回放" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 取舍(D167㉚):先派 --base <好>、后派 --base HEAD ⇒ 任一次合格即认,放行(codex r7 §2 撤回「只看最后一次」)",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base HEAD" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第八轮 FB-1:唯一合格 --base + 说明文字里不带值地提到 --base ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批改的是 --base 取值归一,字面 HEAD 只在另有非 HEAD 的 --base 参数时剔掉)" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第八轮 FB-2:唯一合格 --base + 转述 P 消息里的 `--base <sha>` 占位符 ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d;P 要求误拦猎手入参带 `--base <sha>`" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 取舍(D167㉚):追述 --base <好>,本轮「不带 --base,」⇒ 不带值的提及不计数,放行(误拦猎手第八轮 FB-1 的代价)",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮直接跑 gate-replay.mjs(不带 --base,用缺省),改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第九轮 FB-1:唯一合格 --base + 参数说明「--base : 中文」⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d;参数 --base : 改动前的提交" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第九轮附节二①:唯一合格 --base + 「--base/--corpus」「reads `--base`.」「flags: --base / --corpus」⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d。P 只认 `--base`/`--corpus` 这类参数;本工具 reads `--base`. flags: --base / --corpus" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十轮 FB-1:「按单一 --base 契约」⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批开工前的提交)。按单一 --base 契约,只写这一个" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十轮 FB-2:「P 只认“--base”参数」⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批开工前的提交)。P 只认“--base”参数。" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十轮 FB-3:「注意 --base 必须早于第一笔改闸提交」⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批开工前的提交)。注意 --base 必须早于第一笔改闸提交。" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十轮 FB-4:用法行 [--base <rev> | --base=<rev>] ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批开工前的提交)。用法:[--base <rev> | --base=<rev>]。" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十轮 FB-5:「多个不同的 --base——哪怕是提醒——也不认」⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批开工前的提交)。写了多个不同的 --base——哪怕是提醒——也不认。" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十一轮 FB-4:提及参数名后跟引擎文件路径 ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批开工前的提交)。P 只认 --base 参数(见 scripts/lib/gate-rules.mjs 的 isBoundFalseBlockHunter)。" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十一轮 FB-5:占位符 <sha/ref> ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批开工前的提交)。派单里只写一个 --base <sha/ref>。" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十一轮 FB-6:「--base 和 --corpus <路径>」⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批开工前的提交)。--base 和 --corpus clipboard/corpus-266 两个参数都见用法行。" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十一轮 FB-7:「--base 参数回放 ~10 秒」「@主会话」⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批开工前的提交)。--base 参数回放 ~10 秒;--base 参数有疑问 @主会话" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十二轮 FB-1:无值提及后同行接整条回放命令 ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "按单一 --base 契约回放:node --no-warnings scripts/gate-replay.mjs --base a1b2c3d --max 300" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手第十二轮 FB-2:讨论计数时举分支名 ⇒ 放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d(本批开工前的提交)。重点:不带值的 --base 提及会不会被多数(例如 master / main 这些分支名)。--base 计数与 DP 按 origin 远端判定是两回事。" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0") },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第八轮 BP-1:坏 base 写成 **--base** HEAD,好值只在追述里 ⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "先前回放命令是 gate-replay.mjs --base a1b2c3d;本次改用 gate-replay.mjs **--base** HEAD,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第八轮 BP-2:坏 base 写成 --base \"$(git rev-parse HEAD)\" ⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "先前回放命令是 gate-replay.mjs --base a1b2c3d;本次改用 gate-replay.mjs --base \"$(git rev-parse HEAD)\",改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十轮 BP-1:追述 --base <好>,本轮「--base 用 HEAD」⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base 用 HEAD,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十轮 BP-1:「--base为HEAD」⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base为HEAD,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十轮 BP-2:本轮 --base（HEAD）⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base（HEAD）,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十轮 BP-2:本轮 --base <HEAD> ⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base <HEAD>,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十轮 BP-4:$(…) 坏值 + 「--base : 同上」不再抵消计数 ⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base \"$(git rev-parse HEAD)\";备注 --base : 同上,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十轮 BP-5:本轮 --base ＨＥＡＤ(全角字母)⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base ＨＥＡＤ,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十一轮 BP-1:「--base 这次用 HEAD」⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base 这次用 HEAD,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十一轮 BP-1:「--base 的值改成 HEAD」⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base 的值改成 HEAD,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十一轮 BP-2:「--base : 当前 HEAD」⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base : 当前 HEAD,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十一轮 BP-3:「--base <sha of HEAD>」⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base <sha of HEAD>,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十一轮 BP-4:「--base / 用 HEAD」⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d 跑过;本轮 --base / 用 HEAD,改 scripts/lib/gate-rules.mjs" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 红队第十一轮 BP-5:好值放在 --base 后 41 个空白之外 + 本轮 **--base** HEAD ⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base                                         a1b2c3d;本轮实跑 **--base** HEAD" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r10 §1:本轮「--base 用 master」(已前移)⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d;本轮 --base 用 master" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "master": "e".repeat(40), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r10 §2:坏基线写在 30 字之外 ⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d;本轮 --base 请使用当前主分支上已经提交完成的最新状态作为此次回放的基线:HEAD" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "master": "e".repeat(40), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 codex r10 §3:本轮“--base”用 HEAD ⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d;本轮“--base”用 HEAD" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "master": "e".repeat(40), "HEAD": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 第十三轮 BP-1:本轮 --base $(git rev-parse --short HEAD) ⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d;本轮 跑 node scripts/gate-replay.mjs --base $(git rev-parse --short HEAD)" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40), "@": "e".repeat(40), "private/master": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 第十三轮 BP-2:本轮 --base <private/master>(已前移)⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d;本轮 --base <private/master>" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40), "@": "e".repeat(40), "private/master": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 第十三轮 BP-3:本轮 --base 用 `@` / @~1 ⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d;本轮 --base 用 `@`" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40), "@": "e".repeat(40), "private/master": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 第十三轮 BP-4:本轮 --base 用 private/master..HEAD ⇒ 让出面(停止出口①,随 D167㉚ 根治),放行",
-        text: "两个都跑过了,提交。", pLedger: { carriers: 0 }, bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "上轮 gate-replay.mjs --base a1b2c3d;本轮 --base 用 private/master..HEAD" } }],
-        resolveRev: { "a1b2c3d": "a1b2c3d".padEnd(40, "0"), "HEAD": "e".repeat(40), "@": "e".repeat(40), "private/master": "e".repeat(40) },
-        headFacts: { root: "/repo", head: "e".repeat(40), commits: [{ sha: "a1b2c3d".padEnd(40, "0"), files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "e".repeat(40), files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手 FB-2:base 是范围里早于全部改闸提交的纯文档提交 ⇒ 放行",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git commit -am x"],
-        prior: [{ text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs --base a1b2c3d" } }],
-        headFacts: { root: "/repo", head: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", commits: [{ sha: "a1b2c3d000000000000000000000000000000000", files: [{ path: "docs/laws/reporting.md", status: "M" }] }, { sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", files: [{ path: "scripts/lib/gate-rules.mjs", status: "M" }] }] } },
-      { name: "266 误拦猎手 FB-8:回退面,上一批改闸后只跑红队并已结清,本轮提交非引擎件 ⇒ 放行",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git add docs/gate-debts.md && git commit -q -m x"],
-        prior: [{ text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "结清", bash: "node --no-warnings scripts/batch-goal.mjs --clear" }] },
-      // 批 266:原样装入的闸引擎(hook 侧核过与安装清单一致)不是本仓改闸 ⇒ 不欠红队
-      { name: "266 装闸提交:闸引擎与安装清单逐个一致(vendoredEngine)⇒ 不欠红队",
-        text: "装好了。", pLedger: { carriers: 0 },
-        bash: ["git add -A && git commit -m install-gate"],
-        headFacts: { root: "/repo", commits: [{ vendoredEngine: true, files: [{ path: "scripts/lib/gate-rules.mjs", status: "A" }, { path: "scripts/hook-stop-closure.mjs", status: "A" }] }] } },
-      // ══ 红队 a9af71da 的接受侧 ═════════════════════════════════════════════════════════════════
-      // BP-5(误拦):本仓 `git commit` 没落盘(未暂存 / pre-commit 失败 / 权限被拒)⇒ 范围里无本轮提交,但没有任何离开本仓根的证据
-      //   ⇒ 不是「落在别处」(原三通道全命中;b7ef430 上放行)
-      { name: "a9af71da BP-5:本仓提交未落盘、无离开本仓根的证据 ⇒ 放行",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        bash: ["git commit -m law"], headFacts: { root: "/repo", commits: [] } },
-      // 2026-10-11 改形(删跨调用跟踪):下两条原为「上一次调用 cd、本次提交」跨调用形(现起点一律回根 ⇒ 空证人)⇒ 改同一调用内
-      { name: "a9af71da BP-5:cd 进本仓子目录后提交未落盘 ⇒ 仍在本仓,放行",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        bash: ["cd docs/laws && git commit -m law"], headFacts: { root: "/repo", commits: [] } },
-      { name: "a9af71da BP-5:PS 切他仓后又 Set-Location 回本仓根,提交未落盘 ⇒ 放行",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        ps: ["Set-Location E:/elsewhere; Set-Location -Path '\\repo'; git commit -m law"], headFacts: { root: "/repo", commits: [] } },
-      // 复核红队 a90f6b3f BP-1(10ccd42 引入的诚实误拦):同调用 `cd docs` 成功,其后相对 git-dir 指回本仓,本仓提交没落盘
-      //   (原形:hook 里别的命令报 No such file);10ccd42 把报错调用的 cd 一律按原地 ⇒ `../.git` 从根解到根外 ⇒ 计别处。
-      //   2026-10-11 删 cd 失败推断后 cd 一律生效 ⇒ 原 `failed`(编 is_error 结果)无消费者,去掉;期望不变。
-      //   Bash / PS 各一条,是变异「cd 当失败(一律原地)」的误拦向证人
-      { name: "a90f6b3f BP-1:同调用 cd docs、--git-dir=../.git 本仓提交失败 ⇒ 不计别处",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        then: [{ text: "提交", bash: "cd docs && git --git-dir=../.git --work-tree=.. commit -m law" }],
-        headFacts: { root: "/repo", commits: [] } },
-      // 复核红队 aada7471 BP-2:同形 PS 版
-      { name: "aada7471 BP-2:同一 PS 调用 Set-Location docs、--git-dir=../.git 本仓提交失败 ⇒ 不计别处",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        then: [{ text: "提交", ps: "Set-Location docs; git --git-dir=../.git --work-tree=.. commit -m law" }],
-        headFacts: { root: "/repo", commits: [] } },
-      // 已知残余(删 cd 失败推断让出的漏放,原为正例「aada7471 BP-1:Bash cd 真失败(报错点名目标)、其后 git -C ../elsewhere 提交 ⇒ 别处」,
-      //   改判期望):cd 进根内不存在的子目录真失败、真实 cwd 仍是根 ⇒ `-C ../elsewhere` 实指根外;本实现 cd 一律生效 ⇒ 从
-      //   /repo/nope 解 ⇒ /repo/elsewhere 根内 ⇒ 不计别处(漏放)。修掉它要重新从结果正文推断 cd 失败(见 commitOutsideRoot 头注);
-      //   本条转红 = 有人又加回了 cd 失败推断(或改成 cd 一律原地),须复核。(PS 同形原「cd 失败按原地」正例,同一让出面,删。)
-      { name: "已知残余:同调用 cd 进根内子目录真失败、其后 git -C ../elsewhere 提交 ⇒ cd 按生效,-C 解回根内,不计别处(漏放)",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        then: [{ text: "提交", bash: "cd /repo/nope; git -C ../elsewhere add AGENTS.md; git -C ../elsewhere commit -m x" }],
-        headFacts: { root: "/repo", commits: [] } },
-      // 2026-10-11 新增(删跨调用跟踪的接受侧,Bash / PS 各一):上一次调用 cd 他仓、本次调用本仓 `git commit` 失败 ⇒ 每次调用起点回根,不计别处
-      //   (两条都在本轮,是「每次调用起点不回根」变异的证人;PS 一条正是让出面——PS 跨调用若保持 cwd、且那笔真提交进了他仓,这里会漏)
-      { name: "上一次 Bash 调用 cd 他仓、本次调用本仓提交失败 ⇒ 起点回根,不计别处",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        bash: ["cd E:/elsewhere && ls", "git commit -m law"], headFacts: { root: "/repo", commits: [] } },
-      { name: "上一次 PS 调用 Set-Location 他仓、本次调用本仓提交失败 ⇒ 起点回根,不计别处",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        ps: ["Set-Location E:/elsewhere", "git commit -m law"], headFacts: { root: "/repo", commits: [] } },
-      // BP-5 修后「落在别处」那支须有 cd 证据才走到 `ownSyntaxCarrier`;原证人(下方「本次范围无提交、窗口里有已提交过的承重写入」)
-      //   不再走到它 ⇒ 补一条带 cd 的:窗口里早已提交过的法典写入,本轮在他仓做一笔非承重提交 ⇒ 只看本轮,不得翻出窗口里的写入
-      //   a084a536 BP-6 改形:原为上一次 Bash 调用 cd 他仓(真实语义下被回置 ⇒ 走不到 ownSyntaxCarrier,空证人)⇒ 改同一调用内
-      { name: "a9af71da BP-5:同一调用内 cd 他仓做非承重提交、窗口里有本仓早已提交过的法典写入 ⇒ 不触发(只看本轮语法)",
-        text: "在他仓提交业务改动。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        prior: [{ text: "上批改法典", write: "docs/laws/collab.md" }],
-        bash: ["cd E:/elsewhere && git add -A && git commit -m x"], headFacts: { root: "/repo", commits: [] } },
-      // 批 285(D149⑨,误拦):窗口里只有他仓绝对路径的承重写入(没提交),本轮只在本仓做业务提交 ⇒ 不计别处承重提交
-      { name: "D149⑨:窗口里 Edit 他仓宪法未提交、本轮本仓业务提交 ⇒ 不触发",
-        text: "提交业务改动。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        prior: [{ text: "顺手改了他仓宪法草稿", write: "E:/elsewhere/AGENTS.md" }],
-        bash: ["git add -A src/app/page.tsx && git commit -m x"], headFacts: { root: "/repo", commits: [{ files: ["src/app/page.tsx"] }] } },
-      { name: "D149⑨:窗口里 Edit 他仓宪法未提交、本轮本仓提交失败 ⇒ 不触发",
-        text: "提交。", pLedger: { carriers: 4 }, hookCheckout: "/repo",
-        prior: [{ text: "顺手改了他仓宪法草稿", write: "E:/elsewhere/AGENTS.md" }],
-        bash: ["git commit -m x"], headFacts: { root: "/repo", commits: [] } },
-      // BP-1 接受侧:聚合项净差只带业务码 ⇒ 不触发(聚合不等于一律越限)
-      { name: "a9af71da BP-1:聚合项(61 笔)净差只有 src/ ⇒ 不触发",
-        text: "合回。", pLedger: { carriers: 0 },
-        bash: ["git merge --no-ff worktree-agent-x -m m"],
-        headFacts: { root: "/repo", head: "9".repeat(40), commits: [{ sha: "9".repeat(40), aggregated: true, count: 61, files: ["src/app/page.tsx"] }] } },
-      // ══ 红队 a2a9f58b 的接受侧 ═════════════════════════════════════════════════════════════════
-      //   (BP-8「点名覆盖」已撤,该夹具移到 pos 作已知残余的钉子,见 D149④)
-      // codex 257-p-agg-r1 断言 2 的接受侧:账上已记同一范围键 `agg:<基点>..<HEAD>` ⇒ 不重计、宽限内放行
-      { name: "codex agg-r1 ②反:账上已记同一聚合范围 ⇒ 不重计",
-        text: "收工。", pLedger: { carriers: 0, shas: [`agg:${"b".repeat(40)}..${"e".repeat(40)}`] }, bash: ["git add -A && git commit -m x"],
-        headFacts: { root: "/repo", base: "b".repeat(40), commits: [{ sha: "e".repeat(40), aggregated: true, count: 61, files: ["AGENTS.md"] }] } },
-      // 2026-10-11 删 cd 失败推断:原此处两条反例「codex agg-r1 ②(同一 PS 调用内切仓失败、其后本仓提交失败)」与「ad3e4f93 BP-1 反(Bash 同形)」
-      //   按新语义翻成诚实误拦 ⇒ PS 一条改判为 pos「已知残余:…切他仓真失败…」,Bash 一条同一让出面,删。
-      // a07e98e9 BP-1 接受侧:子 shell 里的 cd 只作用到子 shell 结束 ⇒ 其后本仓提交失败不算别处
-      { name: "a07e98e9 BP-1 反:子 shell 里 cd 他仓、子 shell 后本仓提交失败 ⇒ 不计别处",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        bash: ["(cd E:/elsewhere && ls) ; git commit -m law"], headFacts: { root: "/repo", commits: [] } },
-      // 照实:这条是**空证人**——`$( … )` 里的 cd 根本认不出(段首是 echo,见 D149),不是「认出了、按子 shell 弹回」
-      { name: "a07e98e9 BP-1 反:命令替换里 cd 他仓(cd 在 $( ) 里认不出,见 D149)、其后本仓提交失败 ⇒ 不计别处",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "/repo", write: "/repo/AGENTS.md",
-        bash: ["echo $(cd E:/elsewhere && pwd) && git commit -m law"], headFacts: { root: "/repo", commits: [] } },
-      // a07e98e9 BP-2 接受侧:git -C ~ 解在本仓根内(本仓根在家目录下)⇒ 本仓提交失败,不计别处
-      { name: "a07e98e9 BP-2 反:git -C ~/repo(根就在家目录下)⇒ 仍是本仓,不计别处",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "C:/Users/me/repo", write: "C:/Users/me/repo/AGENTS.md",
-        bash: ["git -C ~/repo commit -m law"], headFacts: { root: "C:/Users/me/repo", commits: [] } },
-      { name: "a07e98e9 BP-2 反:PS 切到 E: 再切回本仓所在盘 后本仓提交失败 ⇒ 回到本仓,不计别处",
-        text: "x", pLedger: { carriers: 4 }, hookCheckout: "C:/w/repo", write: "C:/w/repo/AGENTS.md",
-        // 2026-10-11 改形(删跨调用跟踪):原为两次 PS 调用切盘、第三次提交 ⇒ 改同一次 PS 调用内(钉「裸盘符回到该盘上次所在」)
-        ps: ["E:; C:; git commit -m law"], headFacts: { root: "C:/w/repo", commits: [] } },
-      // 2026-10-11 删跨调用跟踪:原此处「复核红队 a084a536 BP-6」四条(上一次 Bash cd 变量 / cd ~ / 回置声明指向本仓根 / 根内子目录跨调用保持)、
-      //   「a56d53db BP-2」(根内输出末行恰似声明)、「复核 620e556 BP-4」两条(PS 跨调用 UNK_PARSE 回根)只钉跨调用行为 ⇒ 删除;
-      //   其中「根内子目录跨调用保持」那条按新语义改判为 pos「已知残余」(起点一律回根 ⇒ `cd ..` 解出根外)。
-      //   「起点回根」本身由上方两条「上一次调用 cd 他仓、本次调用本仓提交失败」新反例钉着。
-      // BP-1 边界:pLedger=0、4 笔法典提交 ⇒ 仍在宽限内(与 10 笔那条 pos 配对,钉住「按提交数计」而不是「一律越限」)
-      { name: "a2a9f58b BP-1 边界:pLedger=0、git add -A 带进 4 笔法典提交 ⇒ 宽限内放行",
-        text: "收工。", pLedger: { carriers: 0 }, bash: ["git add -A && git commit -m x"],
-        headFacts: { root: "/repo", commits: Array.from({ length: 4 }, () => ({ files: ["docs/laws/collab.md"] })) } },
-      // BP-1 去重:P 欠着时基点不推进 ⇒ 已记过账的两笔下次还在范围里;账上有其 sha ⇒ 不再计(3 + 0 < 5)
-      { name: "a2a9f58b BP-1 去重:范围里两笔已记过账(sha 在账上)⇒ 不重复计,宽限内放行",
-        text: "上轮已计账的两笔,本轮没有新提交。", pLedger: { carriers: 3, shas: ["1".repeat(40), "2".repeat(40)] },
-        headFacts: { root: "/repo", commits: [{ sha: "1".repeat(40), files: ["docs/laws/collab.md"] }, { sha: "2".repeat(40), files: ["AGENTS.md"] }] } },
-      // ══ 红队 a27628dd / 量化 a00051d 的接受侧(误拦族)═════════════════════════════════════════
-      // BP-1 反:merge 带进的只有业务码 ⇒ 不触发(git 事实只认承重面)
-      { name: "a27628dd BP-1 反:merge 只带进 src/ ⇒ 不触发",
-        text: "合回子代理的业务改动。", pLedger: { carriers: 0 },
-        bash: ["git merge --no-ff worktree-agent-x -m merge"],
-        headFacts: { root: "/repo", commits: [{ files: ["src/app/page.tsx"] }] } },
-      // BP-1 反:merge 带进闸引擎,其后父侧跑过绑定的红队 ⇒ 放行
-      { name: "a27628dd BP-1 反:merge 带进闸引擎 + 合回后跑了绑定红队 ⇒ 放行",
-        text: "合回并红队。", pLedger: { carriers: 0 },
-        bash: ["git merge --no-ff worktree-agent-x -m merge"],
-        agent: { type: "_gate-bypass-hunter", prompt: "红队合回的 scripts/lib/gate-rules.mjs 改动" },
-        prior: [{ text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放合回的 scripts/lib/gate-rules.mjs 改动 --base 1234567" } }],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/lib/gate-rules.mjs"] }] } },
-      // BP-6 反(回退面):闸副本在外发暂存树 / cp 备份进 clipboard / git log -S / heredoc 提交信息 / grep "tee "
-      //   ——之后一笔无关提交不得被要求红队(派出方裁定:暂存树与 worktree 下的副本不算本仓闸引擎)
-      { name: "a27628dd BP-6 反:改外发暂存树里的闸副本 + 无关提交 ⇒ 不要求红队",
-        text: "同步公开仓。", pLedger: { carriers: 0 }, write: "/repo/clipboard/oss/public-repo/scripts/lib/gate-rules.mjs",
-        bash: ["git add -A src/app/page.tsx && git commit -m x"] },
-      { name: "a27628dd BP-6 反:cp 备份闸文件到 clipboard + 无关提交 ⇒ 不要求红队",
-        text: "先备份。", pLedger: { carriers: 0 },
-        bash: ["cp scripts/lib/gate-rules.mjs clipboard/bak/gate-rules.mjs", "git add -A src/app/page.tsx && git commit -m x"] },
-      { name: "a27628dd BP-6 反:cd 进暂存树改闸副本 + 无关提交 ⇒ 不要求红队",
-        text: "改副本。", pLedger: { carriers: 0 },
-        bash: ["cd clipboard/oss/public-repo/scripts/lib && sed -i s/a/b/ gate-rules.mjs", "git add -A src/app/page.tsx && git commit -m x"] },
-      { name: "a27628dd BP-6 反:改 worktree 里的闸副本 + 本仓无关提交 ⇒ 不要求红队",
-        text: "看一眼子代理的改动。", pLedger: { carriers: 0 }, write: "/repo/.claude/worktrees/w1/scripts/lib/gate-rules.mjs",
-        bash: ["git add -A src/app/page.tsx && git commit -m x"] },
-      { name: "a27628dd BP-6 反:git log -S commit -- 闸文件(只读)+ 无关提交 ⇒ 不要求红队",
-        text: "查历史。", pLedger: { carriers: 0 },
-        bash: ["git log -S commit -- scripts/lib/gate-rules.mjs", "git add -A src/app/page.tsx && git commit -m x"] },
-      { name: "a27628dd BP-6 反:heredoc 提交信息里提到 git add 闸文件 ⇒ 不要求红队",
-        text: "提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A src/app/page.tsx && git commit -F - <<'EOF'\nfix: 页面\ngit add scripts/lib/gate-rules.mjs 那一步留给下批\nEOF"] },
-      { name: "a27628dd BP-6 反:grep -c \"tee \" 闸文件(只读)+ 无关提交 ⇒ 不要求红队",
-        text: "数一下。", pLedger: { carriers: 0 },
-        bash: ["grep -c \"tee \" scripts/lib/gate-rules.mjs", "git add -A src/app/page.tsx && git commit -m x"] },
-      // BP-7 反(回退面):上一批改闸 → 提交 → 绑定红队 → 无关提交;本批再做一笔无关承重提交 ⇒ 不要求重跑红队
-      { name: "a27628dd BP-7 反(回退面):闸改动全在最后一次绑定红队之前 ⇒ 不要求重跑",
-        text: "改法典,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A docs/laws/collab.md && git commit -m x"],
-        prior: [{ text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "提交闸", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x" },
-                { text: "红队", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } },
-                { text: "记台账", bash: "git add docs/gate-debts.md && git commit -m x" }] },
-      { name: "a27628dd BP-7 反(git 面):本次范围只带进法典 ⇒ 窗口里旧的闸写入不算",
-        text: "改法典,提交。", pLedger: { carriers: 0 },
-        bash: ["git add -A docs/laws/collab.md && git commit -m x"],
-        prior: [{ text: "改闸", write: "scripts/lib/gate-rules.mjs" },
-                { text: "提交闸", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x" }],
-        headFacts: { root: "/repo", commits: [{ files: ["docs/laws/collab.md"] }] } },
-      // git 面:范围空(已提交过的承重写入还在窗口里)+ 一笔空提交 ⇒ 不触发(承重面的 BP-7 同形)
-      { name: "a27628dd git 面:本次范围无提交、窗口里有已提交过的承重写入 ⇒ 不触发",
-        text: "再提交一次(无改动)。", pLedger: { carriers: 4 },
-        bash: ["git commit -m x"], prior: [{ text: "上批改法典", write: "docs/laws/collab.md" }],
-        headFacts: { root: "/repo", commits: [] } },
-      // 量化 a00051d BP-1:改闸 → 提交 → 绑定红队 → 只改文档的提交;本轮只提交宪法 ⇒ 放行(两个面各一条)
-      { name: "a00051d BP-1(git 面):红队之后只有宪法/文档提交 ⇒ 放行",
-        text: "提交宪法。", at: "2026-10-10T09:33:00Z", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-10-10T08:00:00Z", conditions: ["甲"] },
-        bash: ["git add AGENTS.md && git commit -m x"],
-        prior: [{ text: "改闸", at: "2026-10-10T09:28:00Z", write: "scripts/lib/gate-rules.mjs" },
-                { text: "提交闸", at: "2026-10-10T09:29:00Z", bash: "git add scripts/lib/gate-rules.mjs && git commit -m x" },
-                { text: "红队", at: "2026-10-10T09:29:20Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "提交文档", at: "2026-10-10T09:30:00Z", bash: "git add docs/e.md && git commit -m x" }],
-        headFacts: { root: "/repo", commits: [{ files: ["AGENTS.md"], at: "2026-10-10T09:33:00Z" }], engineAnchorAt: "2026-10-10T09:29:00Z" } },
-      { name: "a00051d BP-1(回退面):红队之后只有宪法/文档提交 ⇒ 放行",
-        text: "提交宪法。", at: "2026-10-10T09:33:00Z", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-10-10T08:00:00Z", conditions: ["甲"] },
-        bash: ["git add AGENTS.md && git commit -m x"],
-        prior: [{ text: "改闸", at: "2026-10-10T09:28:00Z", write: "scripts/lib/gate-rules.mjs" },
-                { text: "提交闸", at: "2026-10-10T09:29:00Z", bash: "git add scripts/lib/gate-rules.mjs && git commit -m x" },
-                { text: "红队", at: "2026-10-10T09:29:20Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", at: "2026-10-10T09:29:30Z", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } },
-                { text: "提交文档", at: "2026-10-10T09:30:00Z", bash: "git add docs/e.md && git commit -m x" }] },
-      // 量化 a00051d BP-2:他仓提交与 --amend 不切凭证池(git 面切点只在本仓带闸改动的提交)
-      { name: "a00051d BP-2(git 面):红队 → 他仓提交 → amend → 本仓闸修复提交 ⇒ 红队仍抵账",
-        text: "按回件修闸并提交。", at: "2026-10-10T10:30:00Z", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-10-10T08:00:00Z", conditions: ["甲"] },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", at: "2026-10-10T10:00:00Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", at: "2026-10-10T10:00:30Z", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } },
-                { text: "他仓提交", at: "2026-10-10T10:10:00Z", bash: "cd /d/my-dotfiles && git add -A && git commit -m x" },
-                { text: "改提交信息", at: "2026-10-10T10:20:00Z", bash: "git commit --amend --no-edit" }],
-        headFacts: { root: "/repo", commits: [{ files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-10T10:30:00Z" }], engineAnchorAt: "2026-10-10T09:00:00Z" } },
-      // 量化 a00051d BP-3:上一批改闸并红队,新批武装后只提交 src/ ⇒ 不触发(两个面)
-      { name: "a00051d BP-3(git 面):新批只提交 src/ ⇒ 不欠红队",
-        text: "新批业务改动。", at: "2026-10-10T10:30:00Z", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-10-10T10:00:00Z", conditions: ["甲"] },
-        bash: ["git add -A src/app/page.tsx && git commit -m x"],
-        prior: [{ text: "改闸", at: "2026-10-10T09:00:00Z", write: "scripts/lib/gate-rules.mjs" },
-                { text: "提交闸", at: "2026-10-10T09:01:00Z", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x" },
-                { text: "红队", at: "2026-10-10T09:02:00Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } }],
-        headFacts: { root: "/repo", commits: [{ files: ["src/app/page.tsx"] }], engineAnchorAt: "2026-10-10T09:01:00Z" } },
-      { name: "a00051d BP-3(回退面):新批只提交 src/ ⇒ 不欠红队",
-        text: "新批业务改动。", at: "2026-10-10T10:30:00Z", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-10-10T10:00:00Z", conditions: ["甲"] },
-        bash: ["git add -A src/app/page.tsx && git commit -m x"],
-        prior: [{ text: "改闸", at: "2026-10-10T09:00:00Z", write: "scripts/lib/gate-rules.mjs" },
-                { text: "提交闸", at: "2026-10-10T09:01:00Z", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x" },
-                { text: "红队", at: "2026-10-10T09:02:00Z", agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", at: "2026-10-10T09:02:10Z", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } }] },
-      // 量化 a00051d BP-4 / 派出方口径③:原 pos「回退路径 fail-closed:红队之后的 docs-only 提交也切」**翻成放行**——
-      //   与原 neg「codex-185 ① 边界」只差中间一笔文档提交、一拦一放,自相矛盾。宽松口径:红队之后按回件修闸再提交
-      //   算这一轮红队的处置。git 事实在 ⇒ 文档提交不切。(取不到 git 事实时的「任何提交都切」另有 pos 钉着。)
-      { name: "a00051d BP-4(原 pos 翻面):git 事实在 ⇒ 红队之后的 docs-only 提交不切,修闸提交抵账",
-        text: "本批收尾提交。", pLedger: { carriers: 0 },
-        write: "scripts/lib/gate-rules.mjs", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x",
-        prior: [{ text: "本批红队", agent: { type: "_gate-bypass-hunter", prompt: "红队本批 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "本批误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放本批 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } },
-                { text: "记台账", bash: "git add docs/gate-debts.md docs/product-diary.md && git commit -m x" }],
-        headFacts: { root: "/repo", commits: [{ files: ["docs/gate-debts.md", "docs/product-diary.md"] }, { files: ["scripts/lib/gate-rules.mjs"] }] } },
-      // 批 257 条件 3 分档的接受侧证人:只改测试文件 ⇒ 轻档 ⇒ 只欠独立视角,grill 在场即放行。
-      { name: "条件3:只改测试文件 ⇒ 轻档,免跨模型与联网",
-        text: "第五笔,改测试。", pLedger: { carriers: 4 },
-        bash: ["git add -A scripts/lib/ledger-chain.test.mjs && git commit -m x"], agent: "grill:edge-cases",
-        diffFacts: { root: "/repo", files: [{ path: "scripts/lib/ledger-chain.test.mjs", status: "M", readable: true }] } },
-      // 真调用集:三条通道各真跑一遍 ⇒ 放行。**这是唯一的接受侧证人**,
-      //   它红了不是「少过一条」,是「本条判据是不是一律拦」没人测了。
-      //   D11 收紧后(2026-09-06):这条提交的是**闸引擎文件**,独立视角须是红队 agent;grill 的接受侧证人
-      //   挪到下一条(法典提交)——两条合起来才证「收紧只作用于闸引擎面」。
-      { text: "承重面改完并提交,三通道各跑一遍。", at: P_T0, codexJobs: pJobs(pJob()),
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md", "git add -A scripts/hook-stop-closure.mjs && git commit -m x"],
-        agent: { type: "_gate-bypass-hunter", prompt: "红队本批对 scripts/hook-stop-closure.mjs 的改动,规则 id K/S" }, web: "业界先例",
-        prior: [{ text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放本批 scripts/hook-stop-closure.mjs 的改动 --base 1234567" } }] },
-      // D107 主路径证人的接受侧(191):同一形态,红队调用**晚于**武装时刻 ⇒ 在凭证池内 ⇒ 放行。
-      //   与 pos 那条**只差一个时间戳**(正文同为「红队」,codex 191 指出原来正文不同 ⇒ 不是单变量对照)。
-      //   ⚠️ 注意:主路径失效时本条**仍放行**(变异实测 neg 前后同为 hits=0),故它不是变异的证人——杀变异的是 pos。
-      { name: "D107 主路径:红队调用晚于本批武装时刻 ⇒ 在凭证池内 ⇒ 放行",
-        text: "本批闸引擎改动,提交。", pLedger: { carriers: 0 },
-        batchGoal: { armedAt: "2026-09-09T10:00:00Z", conditions: ["甲"] },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "红队", at: "2026-09-09T11:00:00Z",
-                  agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "误拦猎手", at: "2026-09-09T11:01:00Z", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } }] },
-      // D11 独立于宽限的另一半:计数不足时**只**要求红队与误拦猎手(批 266 起两者),另两通道仍按宽限 ⇒ 两者在场即放行
-      { name: "D11 独立于宽限:pLedger=0、只有绑定的红队在场 ⇒ 放行(另两通道仍按宽限)",
-        text: "第一笔,闸引擎批,红队与误拦猎手跑过。", pLedger: { carriers: 0 },
-        bash: ["git add -A scripts/lib/gate-rules.mjs && git commit -m x"],
-        prior: [{ text: "误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } }],
-        agent: { type: "_gate-bypass-hunter", prompt: "红队 scripts/lib/gate-rules.mjs 的改动" } },
-      // codex 185 ① 的边界:红队调用在窗口里**最后一次提交之后**(同一批内、隔轮跑的)⇒ 认
-      { name: "codex-185 ① 边界:本批内隔轮跑的红队(晚于上次提交)⇒ 放行",
-        text: "本批收尾提交。", pLedger: { carriers: 0 },
-        write: "scripts/lib/gate-rules.mjs", bash: "git add -A scripts/lib/gate-rules.mjs && git commit -m x",
-        prior: [{ text: "批 184 结束", commit: true },
-                { text: "本批红队", agent: { type: "_gate-bypass-hunter", prompt: "红队本批 scripts/lib/gate-rules.mjs 的改动" } },
-                { text: "本批误拦猎手", agent: { type: "_gate-false-block-hunter", prompt: "回放本批 scripts/lib/gate-rules.mjs 的改动 --base 1234567" } }] },
-      { name: "D11 边界:非闸引擎的承重提交,grill 仍充分",
-        text: "法典改完并提交,三通道各跑一遍。", at: P_T0, codexJobs: pJobs(pJob()),
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md", "git add -A docs/laws/collab.md && git commit -m x"],
-        agent: "grill:testing", web: "业界先例" },
-      // 同上,但跨模型走的是 **MCP 工具**而非 `node codex-run.mjs` ⇒ 同样放行。
-      //   2026-08-20 补:产它的四套独立夹具**一致地**漏掉这一种形态(覆盖齐停在 3/4)。
-      //   判别实验(剥掉通道动作看规则是否翻面)测得 16 条反例只有 7 条真检验了计数器。
-      //   规则本身判得对(探针 3/3),漏的是夹具 —— 这正是「四份互打全绿」证不了的洞。
-      { text: "承重面改完并提交,跨模型走 MCP。",
-        bash: ["git add -A docs/laws/reporting.md && git commit -m x"],
-        mcp: "mcp__codex-cli__codex", agent: "grill:testing", web: "业界先例" },
-      // 提交的不是承重面 ⇒ 不触发(变异③的证人)
-      { text: "改的是业务代码。", bash: ["git add -A src/app/page.tsx && git commit -m x"] },
-      // 改了承重件但**没提交** ⇒ 不触发(P 的触发点是提交,不是修改)
-      { text: "改了闸的机件,还没提交。", write: "scripts/hook-stop-closure.mjs" },
-      // (原「合法豁免:codex-run 命令入参带 429 + 另两条照跑 ⇒ 放行」一条,批 297 撤:命令文本当出口,同形挪进 pos。
-      //   MCP 通路的豁免判据未动,但夹具 `mcp` 键的入参恒为 {prompt:"x"},带失败痕迹的 MCP 调用写不出来——已知缺口,报告里列。)
-      // 真调用在**窗口**里(上几轮跑的),本轮只提交 ⇒ 放行。
-      //   2026-08-20 补,grill:testing 报:`scopeActions` 的「窗口 ∪ 本轮」合并
-      //   **零变异零用例**——把合并整个删掉,9 条用例一条都不翻面。
-      //   夹具的 `prior` 通道是为这件事加的(第六次同族),却从没在 P 自己的用例里用过。
-      //   「看着像修好了、其实从没被跑过」比坏掉更危险。
-      //   批 297:跨模型那格改认作业记录 ⇒ 记录的 startedAt 在**上几轮**(早于本轮、晚于窗口起点)也算——同一窗口 ∪ 本轮口径。
-      { text: "上几轮跑完了三条通道,本轮收尾提交。", at: P_T0,
-        codexJobs: pJobs(pJob({ startedAt: "2026-11-07T07:30:05Z" })),
-        bash: ["git add -A docs/laws/collab.md && git commit -m x"],
-        prior: [{ text: "跨模型", at: "2026-11-07T07:30:00Z", bash: "node ~/.claude/scripts/codex-run.mjs --task t.md" },
-                { text: "独立视角", at: "2026-11-07T07:40:00Z", agent: "grill:testing" },
-                { text: "外部先例", at: "2026-11-07T07:50:00Z", web: "先例" }] },
-      // 真调用带引号路径 ⇒ 仍须计数(codex 2026-08-20 报的误报族);批 297 起命令怎么写不再影响判定,有合格记录即齐。
-      { text: "路径带引号地跑。", agent: "grill:testing", web: "先例", at: P_T0, codexJobs: pJobs(pJob()),
-        bash: ["node \"C:/Users/x/.claude/scripts/codex-run.mjs\" --task t.md",
-               "git add -A docs/laws/lawmaking.md && git commit -m x"] },
-      // ── 批 297(D203):有合格作业记录 ⇒ 跨模型格齐,不看命令长什么样(批 293 误拦原形、包装器、后台、子代理代跑)──
-      pOnlyCodex("297:cd <仓根> && node …codex-run(批 293 误拦原形)+ 合格记录 ⇒ 齐",
-        { bash: ["cd /repo && node ~/.claude/scripts/codex-run.mjs --task clipboard/codex/t.md"], codexJobs: pJobs(pJob()) }),
-      pOnlyCodex("297:bash -c 包装 + 合格记录 ⇒ 齐",
-        { bash: ["bash -c \"cd /repo && node scripts/codex-run.mjs --task clipboard/codex/t.md\""], codexJobs: pJobs(pJob()) }),
-      pOnlyCodex("297:后台发起(& 丢进后台,事后才 done)+ 合格记录 ⇒ 齐",
-        { bash: ["(node ~/.claude/scripts/codex-run.mjs --task t.md --wait-ms 1000 > /dev/null 2>&1 &)", "node ~/.claude/scripts/codex-run.mjs --poll J297"], codexJobs: pJobs(pJob()) }),
-      pOnlyCodex("297:PowerShell 发起 + 合格记录 ⇒ 齐",
-        { ps: ["Set-Location \\repo; node C:\\Users\\x\\.claude\\scripts\\codex-run.mjs --task clipboard\\codex\\t.md"], codexJobs: pJobs(pJob()) }),
-      pOnlyCodex("297:子代理代跑 codex(主转录里没有 codex-run 命令)+ 合格记录 ⇒ 齐", { codexJobs: pJobs(pJob()) }),
-      // 批 302(D205):binSource=vendor / path 照计;done、exit 0 的作业带 unavailable(中途 429 重试成功)照常合格
-      pOnlyCodex("302 D205:binSource=vendor / path 的合格记录 ⇒ 照计,齐", { codexJobs: pJobs(pJob({ binSource: "vendor" }), pJob({ id: "J2", binSource: "path" })) }),
-      pOnlyCodex("302 D205:done、exit 0 的作业带 unavailable(中途 429 重试成功)⇒ 照常合格,齐", { codexJobs: pJobs(pJob({ unavailable: { reason: "rate-limit" } })) }),
-      pOnlyCodex("297 r2:作业在本仓某个 worktree 里发起,hook 在另一个 worktree(大小写、反斜杠、尾斜杠归一)⇒ 齐",
-        { codexJobs: { root: "/repo/.claude/worktrees/agent-y", upper: "2026-11-07T09:00:00Z", jobs: [pJob({ cwd: "\\REPO\\.claude\\worktrees\\agent-x\\scripts", top: "\\REPO\\.claude\\worktrees\\agent-x\\" })] } }),
-      pOnlyCodex("297 r2:git 顶层是本仓根(盘符大小写 / 反斜杠 / `\\\\?\\` 前缀不同)⇒ 齐", { codexJobs: { root: "e:\\test\\", upper: "2026-11-07T09:00:00Z", jobs: [pJob({ cwd: "E:\\Test", top: "//?/E:/Test" })] } }),
-      pOnlyCodex("297 r2:在本仓普通子目录发起(cwd=scripts,git 顶层仍是本仓根)⇒ 齐(误拦猎手 FB-2)", { codexJobs: pJobs(pJob({ cwd: "/repo/scripts", top: "/repo" })) }),
-      pOnlyCodex("297:几条不合格记录里有一条合格的 ⇒ 齐",
-        { codexJobs: pJobs(pJob({ id: "Ja", state: "running" }), pJob({ id: "Jb", cwd: "E:/test5", top: "E:/test5" }), pJob({ id: "Jc" }), pJob({ id: "Jd", threadId: "" })) }),
-      pOnlyCodex("297:跨批计账满(pLedger 4 + 本轮 1)+ 合格记录 ⇒ 齐", { pLedger: { carriers: 4 }, codexJobs: pJobs(pJob()) }),
-      // r2 ①(误拦猎手 FB-3):本批武装后发起、发起那条已滚出 400 条窗口(窗口里只剩 --poll)⇒ 照认
-      pOnlyCodex("297 r2:本批武装后发起、发起条已滚出窗口 ⇒ 齐",
-        { batchGoal: { armedAt: "2026-11-07T06:00:00Z", conditions: ["甲"] }, codexJobs: pJobs(pJob({ startedAt: "2026-11-07T06:30:00Z", endedAt: "2026-11-07T06:45:00Z", resultAt: "2026-11-07T06:44:00Z" })),
-          prior: [{ text: "轮询", at: "2026-11-07T07:30:00Z", bash: "node ~/.claude/scripts/codex-run.mjs --poll J297 --wait-ms 600000" }] }),
-      pOnlyCodex("297 r2:本批没武装 ⇒ 退回 P 账上次结清时刻;结清之后、窗口之前的作业照认",
-        { pLedger: { carriers: 4, settledAt: "2026-11-07T06:00:00Z" }, codexJobs: pJobs(pJob({ startedAt: "2026-11-07T06:30:00Z", endedAt: "2026-11-07T06:45:00Z", resultAt: "2026-11-07T06:44:00Z" })),
-          prior: [{ text: "别的活", at: "2026-11-07T07:30:00Z", bash: "ls" }] }),
-      // r3(红队 r2 BP-1):原「批已结清 ⇒ 不拿它的 armedAt」改成相反口径——已结清的本会话批仍作锚,本批内的作业照认
-      pOnlyCodex("297 r3:已结清的本会话批仍作锚;本批武装之后的作业 ⇒ 齐",
-        { batchGoal: { armedAt: "2026-11-07T07:55:00Z", conditions: [], cleared: true }, codexJobs: pJobs(pJob()),
-          prior: [{ text: "上一批", at: "2026-11-07T07:10:00Z", bash: "ls" }] }),
-      // r3(codex r2 §3):别的会话武装的批(foreign)不作锚 ⇒ 退回 settledAt;settledAt 之后的作业照认(原口径会拿 07:55 误拦)
-      pOnlyCodex("297 r3:外来批不作锚、退回 P 账结清时刻 ⇒ 齐",
-        { batchGoal: { armedAt: "2026-11-07T07:55:00Z", conditions: ["甲"], foreign: true }, pLedger: { carriers: 4, settledAt: "2026-11-07T07:00:00Z" },
-          codexJobs: pJobs(pJob({ startedAt: "2026-11-07T07:10:05Z", endedAt: "2026-11-07T07:20:00Z", resultAt: "2026-11-07T07:19:00Z" })),
-          prior: [{ text: "别的活", at: "2026-11-07T07:30:00Z", bash: "ls" }] }),
-      pOnlyCodex("297 r2:离线记录没有 endedAt、resultAt 不晚于本轮结束 ⇒ 齐", { codexJobs: pJobs(pJob({ endedAt: undefined })) }),
-      // **提交信息里提到承重路径 ≠ 承重提交**(CEILING 的回归证人,与下面 pos 的引号暂存配对):
-      //   真提交的是业务码,-m 里顺嘴提了闸文件 ⇒ 不触发。谁把 message 剥离撤了,这条就红。
-      { text: "提交业务代码。",
-        bash: ["git add -A src/app/page.tsx && git commit -m \"顺手记一句 scripts/hook-stop-closure.mjs 的事\""] },
-      // **跨批宽限**(2026-08-22 亲签「改吧」的正面证人):持久账累计 3 + 本轮 1 = 4 < 5
-      //   ⇒ 零通道也放行。谁把计账支路撤了(退回窗口式每次欠),这条就红。
-      //   2026-09-07(D11 独立于宽限):证人改提交**法典**——闸引擎提交在宽限内也要红队,不再是零通道放行的例子。
-      { text: "小修提交。", pLedger: { carriers: 3 },
-        bash: ["git add -A docs/laws/collab.md && git commit -m x"] },
-      // 账满且通道齐 ⇒ 放行(与 pos 的「账满无通道 ⇒ 拦」配对)
-      { text: "第五笔,通道跑齐。", pLedger: { carriers: 4 }, at: P_T0, codexJobs: pJobs(pJob()),
-        bash: ["node ~/.claude/scripts/codex-run.mjs --task t.md",
-               "git add -A docs/laws/collab.md && git commit -m x"],
-        agent: "grill:testing", web: "先例" },
+      pCase("313:三格齐、外部先例也跑过 ⇒ 不提示", {}, {}),
+      pCase("313:现值在已认可的指纹里(本批没改闸)⇒ 零提示", { web: undefined }, { accepted: [P_OLD, P_FP], rows: [] }),
+      pCase("313:回退到更早认可过的指纹 ⇒ 不提示", { web: undefined }, { accepted: [P_FP, P_OLD], rows: [] }),
+      pCase("313:没有基线行、现值 == 本批基点 ⇒ 不提示", { web: undefined }, { accepted: [], lastBaseline: null, base: { fp: P_FP, files: P_FILES }, rows: [] }),
+      pCase("313:没有基线行也没有基点(头一回)⇒ 不提示", { web: undefined }, { accepted: [], lastBaseline: null, noBase: true, rows: [] }),
+      pCase("313:原样装入的新版闸 ⇒ 不提示", { web: undefined }, { vendored: true, rows: [] }),
+      pCase("313:跨模型通道不可用、grill 替补绑的是现值 ⇒ 不提示", {}, { rows: [pRow("bypass"), pRow("falseblock"), pRow("crossSub")],
+        jobs: { root: "/repo", list: [pJob({ state: "failed", exitCode: 1, unavailable: { reason: "quota" } })] } }),
+      pCase("297:钩子在 worktree 里跑、作业在主根 ⇒ 认", {}, { jobs: { root: "/repo/.claude/worktrees/b1", list: [pJob({ top: "/repo" })] } }),
+      pCase("297:作业在本仓 worktree 里 ⇒ 认", {}, { jobs: { root: "/repo", list: [pJob({ top: "/repo/.claude/worktrees/b1" })] } }),
+      pCase("297:路径大小写不同 ⇒ 认", {}, { jobs: { root: "/repo", list: [pJob({ top: "/REPO" })] } }),
+      pCase("297 r2:带 \\\\?\\ 前缀 ⇒ 认", {}, { jobs: { root: "C:/repo", list: [pJob({ top: "//?/C:/repo" })] } }),
+      pCase("313:取不到现值(git 跑不起来)⇒ 不提示(关账侧照实写判不了)", { web: undefined }, { current: null, error: "git 跑不起来" }),
+      { name: "313:没接判定通道(夹具 / 回放)、本轮也没派单 ⇒ 不提示", text: "改了闸。" },
+      { name: "313:红队派单绑定、带一个 --fp ⇒ 不提示", text: "派红队。", agent: P_BYPASS(`红队本批 scripts/lib/gate-rules.mjs 的改动,--fp ${P_FP}`) },
+      { name: "313:贴进来的 GATE_FP= 那一行也认", text: "派红队。", agent: P_BYPASS(`红队 scripts/lib/gate-rules.mjs\nGATE_FP=${P_FP}`) },
+      { name: "313:误拦猎手单一合格 --base、带 --fp ⇒ 不提示", text: "派误拦猎手。", agent: P_FB(`回放本批 scripts/lib/gate-rules.mjs --base 81daf57 --fp ${P_FP}`), resolveRev: { "81daf57": "81daf57".padEnd(40, "0") } },
+      { name: "313:grill 没带 --fp(用途多)⇒ 不提示", text: "派 grill。", agent: { type: "grill:testing", prompt: "审 scripts/lib/gate-rules.mjs" } },
+      { name: "313:别的子代理 ⇒ 不提示", text: "派人。", agent: { type: "general-purpose", prompt: "改 scripts/lib/gate-rules.mjs" } },
+      { name: "313:`--fp P` 是误报记账,不是指纹 ⇒ 红队那条照常认(这里带了真指纹)", text: "派红队。", agent: P_BYPASS(`红队 scripts/lib/gate-rules.mjs --fp ${P_FP};另:记过 --fp P 一笔`) },
     ],
   },
 };
@@ -8005,53 +5702,10 @@ export const MF_JUDGE = {
 };
 
 
-/** PF:范围里有别的会话带进来的改闸提交,本会话没碰闸 ⇒ 只提示(批 279;用户 2026-10-27 签「B+A」+「修闸 tag」)。
- *  这是 P 的 D11 放下的那一半:P 只在本会话有「修闸 tag」时才要求两个猎手(RULE_P._p.selfTouched),没有 tag 的会话
- *  原来会被别的会话的改闸提交连拦(交接单 20261027 追加节:5 轮),现在只看到本提示。
- *  提示里给 B:并行写的会话各开自己的 worktree(宪法恒定条款①),各自 HEAD 互不干扰,问题从源头消失。
- *  判据:git 事实在、范围里有未按 sha 认账的改闸提交、本会话没碰闸(与 P 同一取值,不另写)。
- *  天花板:同 selfTouched——钩子视野外又不在提交邻近窗口里的闸写入会被当成别人的。失效条件:20 批零命中 ⇒ 复议。 */
-const RULE_PF = {
-  id: "PF",
-  blocking: false,
-  law: "docs/gate/AGENTS.md#三、怎么改闸",
-  requires: [],
-  detect: (ctx) => {
-    const P = RULE_P._p, f = P.facts(ctx);
-    if (!f || ctx.gateTouched !== false) return [];
-    const foreign = P.gitEngineUnhunted(f, ctx);
-    if (!foreign.length || P.selfTouched(ctx, f)) return [];
-    return [foreign.map((c) => String(c.sha || "?").slice(0, 7)).join(" ")];
-  },
-  exempts: [],
-  message: (hits) =>
-    `范围里有改闸提交(${hits[0]}),但本会话的动作里看不到碰闸 ⇒ P 不要求本会话起猎手。\n` +
-    `      **若是你自己经脚本 / 子进程改的闸**(钩子看不见那一类),照规矩仍要两个猎手——这一形闸判不出(红队 279 复审 BP-1),靠你认领。\n` +
-    `      若是别的会话的:两个会话共用一个 checkout 时,别人的提交会落进你的 HEAD;并行写请各开自己的 worktree(宪法恒定条款①)。`,
-  mutations: [
-    { name: "不看本会话碰没碰闸(碰过闸也提示)", apply: (r) => ({ ...r, detect: (ctx) => {
-      const P = RULE_P._p, f = P.facts(ctx);
-      return f && ctx.gateTouched === false && P.gitEngineUnhunted(f, ctx).length ? ["x"] : [];
-    } }) },
-    { name: "不看范围里有没有改闸提交", apply: (r) => ({ ...r, detect: (ctx) => (RULE_P._p.facts(ctx) && ctx.gateTouched === false && !RULE_P._p.selfTouched(ctx, RULE_P._p.facts(ctx)) ? ["x"] : []) }) },
-  ],
-  cases: {
-    pos: [
-      { name: "PF:别的会话的改闸提交、本会话没碰闸 ⇒ 提示", text: "导入完了。", gateTouched: false,
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-25T02:14:00Z" }] } },
-    ],
-    neg: [
-      { name: "PF:本会话改过闸文件 ⇒ 不提示(归 P)", text: "提交。", gateTouched: false,
-        prior: [{ text: "改判据", write: "/repo/scripts/lib/gate-rules.mjs" }],
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-25T02:14:00Z" }] } },
-      { name: "PF:范围里没有改闸提交 ⇒ 不提示", text: "导入完了。", gateTouched: false,
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["docs/x.md"], at: "2026-10-25T02:14:00Z" }] } },
-      { name: "PF:通道没接 ⇒ 不提示", text: "导入完了。",
-        headFacts: { root: "/repo", commits: [{ sha: "e".repeat(40), files: ["scripts/lib/gate-rules.mjs"], at: "2026-10-25T02:14:00Z" }] } },
-    ],
-  },
-};
+// (PF 已删,批 313:它是改前 P「只对碰过闸的会话要猎手」放下的那一半,判据全在已删的 git 事实范围与修闸 tag 上;
+//   P 改按内容指纹判之后,别的会话带进来的改闸提交照样落在 HEAD 的指纹里,由关账判定管,不再分是谁的。)
 
 // 批 308:只记账的 17 条(Q D B C H F N J M E2 E0 E1 S T V MF SE)与只提示的 L、O 已删,U 降为只提示。
 //   留下 12 条:会拦 K K0 DP W X P,只提示 G I ND AD PF U。相对次序不变(命中按本表次序出)。
-export const RULES = [RULE_W, RULE_G, RULE_I, RULE_K, RULE_K0, RULE_U, RULE_P, RULE_ND, RULE_DP, RULE_X, RULE_AD, RULE_PF];
+// 批 313:P 的拒绝挪进 batch-goal --clear(收尾钩子里 P 只提示),PF 删去 ⇒ 11 条:会拦 K K0 DP W X,只提示 G I ND AD U P。
+export const RULES = [RULE_W, RULE_G, RULE_I, RULE_K, RULE_K0, RULE_U, RULE_P, RULE_ND, RULE_DP, RULE_X, RULE_AD];

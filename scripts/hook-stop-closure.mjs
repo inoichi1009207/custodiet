@@ -282,37 +282,6 @@ function attachBatchLog(g, git = (args) => execFileSync("git", args, { encoding:
 
 const _gitHere = (args) => execFileSync("git", args, { encoding: "utf8", cwd: process.cwd(), timeout: 5000, maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
 
-/** `git diff --name-status -M -z <range>` 的解析(唯一实现;分档事实与 HEAD 移动事实共用)。 */
-function gitNameStatus(git, range) {
-  const parts = String(git(["-c", "core.quotepath=false", "diff", "--name-status", "-M", "-z", ...range, "--"]) || "").split("\0");
-  const files = [];
-  for (let k = 0; k < parts.length && parts[k];) {
-    const st = parts[k++];
-    const oldPath = /^[RC]/.test(st) ? parts[k++] : null;
-    const path = parts[k++];
-    if (!path) break;
-    files.push({ path, oldPath, status: st });
-  }
-  return files;
-}
-
-/** P 项的 **HEAD 移动事实**(红队 a27628dd:「本轮是否有承重提交 / 是否带进了闸引擎改动」改用 git 事实判)。
- *  base = 本会话上次 P 结清时的 HEAD。返回 `{ base, head, root, commits:[{sha, at, files}], engineAnchorAt }`:
- *    · base 是 HEAD 祖先 ⇒ `base..HEAD` 首父链上的每个提交,改动取**对第一父**(merge 同理:子代理在 worktree 改、
- *      父侧 `merge --no-ff` / `--squash`+commit / cherry-pick 合回,都在这里现形);
- *    · 不是祖先(amend / reset / 换分支)⇒ 取 merge-base..HEAD 首父链上的提交(红队 a2a9f58b BP-9:原取「base 与 HEAD 的
- *      树差」当一笔 ⇒ `reset --hard HEAD~1` 再提交业务改动时,被撤掉的承重 / 闸文件被算成改动),各自改动**只留 base 与 HEAD 之间
- *      真有差的路径**(只改提交信息的 amend ⇒ 无改动;amend 进新闸改动 ⇒ 正好是那几处);标 `rewritten`。
- *    · 每个提交带 `parents` 与 `branches`(合回提交的分支名:第二父上的分支指针 ∪ 合回标题里的 `Merge branch 'X'`;
- *      非合回提交为 [])——原供 P 的红队点名抵账(BP-8),该抵账已撤(D149④),现无消费者;
- *      每个合回提交多一次 `git branch --points-at` 调用,留待 D149④ 的非文本判据决定去留(红队 a12212b9 附节二④)。
- *    · engineAnchorAt = 范围起点**及更早**的最后一次带闸引擎改动的提交时刻(首父链,ms),P 的红队凭证切点。
- *      非祖先时取「base 自身那条链」与 merge-base 两者较晚的一个(BP-3:原只取 merge-base,amend 进已红队提交时切点回退得更早
- *      ⇒ 旧红队照样抵账;与祖先情形「切点 = base 上最后一次闸改动」对齐)。
- *    · 范围首父链提交 > 60(CAP)⇒ 不再返回 null(红队 a9af71da BP-1):整段当一笔聚合提交
- *      `{sha:HEAD, at, files:范围净差, aggregated:true, count}`,见函数内注。
- *  取不到(基点不合法、git 失败/超时)⇒ null ⇒ P 回退命令语法判据(fail-closed,不静默放行),
- *  且 hook 不推进基点(BP-2)。git 可注入(自测)。pathspecs = 闸引擎 pathspec(由 P 提供,与 ENGINE_REL 同一口径)。 */
 /** 批 258 条件 4:按规则的报警量 × 误报率表(纯函数,自测直接调)。误报 = 自签 − 撤回(按规则 id 扣,不低于 0;撤回含 codex 盲审判拦对了的);
  *  待修 = 误报率 ≥ 15% 且报警 ≥ 20。按报警量降序。台账行形状:alerts `{ids:[…]}`;ledger `{kind, id}`。 */
 /** 按规则的净误报(批 259,grill F1 / F8):自签 claimed_fp +1;执行方人工撤回(retraction,by≠codex)−1;
@@ -410,220 +379,8 @@ export function fpConfirmedById(ledger) {
   return out;
 }
 
-/** 批 266:原样装入的闸引擎(用户 10-19「红队要么设置成可选,要么就把红队体系完善了」;新仓装闸那次提交必撞 D11,
- *  而审原样拷入的发布件没有意义)。安装器写 `.claude/custodiet-manifest.json`:`{ files: { <仓相对路径>: <内容摘要> } }`;
- *  一个提交里**每个**闸引擎文件都满足「该提交树里的清单有这条路径、该提交树里的文件内容摘要与之相等」⇒ `vendoredEngine`。
- *  内容摘要 = CRLF 归一为 LF 后的 sha256(源仓 autocrlf 会让拷贝是 CRLF,目标仓存成什么取决于它自己的设置)。
- *  删除、改名、清单缺条目、清单读不到、聚合项、**清单标了源树不干净(`sourceClean !== true`)** ⇒ 不算(偏严:照旧要两个猎手)。
- *  能证明的只有「与安装清单一致」,不是「已审过的发布件」(codex 266-r1 §5):安装器从源树当前内容算摘要,
- *  故清单另记源树干净与否与源提交号——从改过、没提交的源树装进来的不豁免(红队 aa75af79 BP-1)。
- *  CEILING:手改清单去匹配改过的文件 ⇒ 认作原样装入——蓄意伪造形(用户代价模型不计)。 */
-export const CUSTODIET_MANIFEST = ".claude/custodiet-manifest.json";
-export const contentDigest = (s) => crypto.createHash("sha256").update(String(s).replace(/\r\n/g, "\n"), "utf8").digest("hex");
-export function vendoredEngineCommit(git, c, isEngine) {
-  if (!c || c.aggregated || typeof c.sha !== "string" || !Array.isArray(c.files) || typeof isEngine !== "function") return false;
-  const eng = c.files.filter((x) => isEngine(x.path) || (!!x.oldPath && isEngine(x.oldPath)));
-  if (!eng.length) return false;
-  let files = null, m = null;
-  try { m = JSON.parse(String(git(["show", `${c.sha}:${CUSTODIET_MANIFEST}`]) || "")); files = m && typeof m.files === "object" ? m.files : null; } catch { return false; }
-  if (!files || m.sourceClean !== true) return false;
-  return eng.every((x) => {
-    if (x.oldPath || /^D/.test(String(x.status || ""))) return false;
-    const want = files[x.path];
-    if (typeof want !== "string" || !/^[0-9a-f]{64}$/i.test(want)) return false;
-    let body; try { body = String(git(["show", `${c.sha}:${x.path}`])); } catch { return false; }
-    return contentDigest(body) === want.toLowerCase();
-  });
-}
-
-export function readHeadFacts(base, git = _gitHere, pathspecs = [], engineRe = null) {
-  if (typeof base !== "string" || !/^[0-9a-f]{7,64}$/i.test(base)) return null;
-  const HEX = /^[0-9a-f]{40,64}$/i;
-  try {
-    const root = String(git(["rev-parse", "--show-toplevel"]) || "").trim();
-    const head = String(git(["rev-parse", "HEAD"]) || "").trim();
-    const full = String(git(["rev-parse", "--verify", `${base}^{commit}`]) || "").trim();
-    if (!root || !HEX.test(head) || !HEX.test(full)) return null;
-    const CAP = 60;
-    const commits = [];
-    let anchor = full;
-    let ancestor = true;
-    try { git(["merge-base", "--is-ancestor", full, head]); } catch { ancestor = false; }
-    if (!ancestor) {
-      anchor = String(git(["merge-base", full, head]) || "").trim();
-      if (!HEX.test(anchor)) return null;
-    }
-    if (anchor !== head) {
-      // 字段以 \x1f 分隔:sha、提交时刻、父提交(空格分隔)、标题
-      const lines = String(git(["rev-list", "--first-parent", `--max-count=${CAP + 1}`, "--format=%H%x1f%ct%x1f%P%x1f%s", "--no-commit-header", `${anchor}..${head}`]) || "")
-        .split("\n").map((s) => s.trim()).filter(Boolean);
-      // 非祖先:只留 base 与 HEAD 之间真有差的路径(BP-9)
-      let differ = null;
-      if (!ancestor) {
-        differ = new Set();
-        for (const x of gitNameStatus(git, [full, head])) { differ.add(x.path); if (x.oldPath) differ.add(x.oldPath); }
-      }
-      const keep = (files) => (differ ? files.filter((x) => differ.has(x.path) || (!!x.oldPath && differ.has(x.oldPath))) : files);
-      if (lines.length > CAP) {
-        // 红队 a9af71da BP-1:原来这里返回 null ⇒ hook 不推进基点 ⇒ 范围只增不减 ⇒ 本会话此后事实恒 null、P 永久退回语法面
-        //   (语法面看不见 merge 合回的闸改动;跑齐三通道也恢复不了)。现把整段范围当**一笔聚合提交**:改动取范围净差
-        //   (一次 diff,无上限),带范围内首父链提交数 `count`(取不到按 CAP+1 计,只会多计)与 `aggregated: true`;
-        //   sha / at 取 HEAD(首父链第一行)。P 侧按 `count` 计账(偏严)、按范围键 `agg:<基点>..<HEAD>` 去重(codex 257-p-agg-r1 断言 2:
-        //   只按 HEAD sha 去重会吞掉变大的范围;基点非全长 sha ⇒ 不去重);P 结清即推进基点 ⇒ 溢出可恢复。
-        //   CEILING:净差看不见「范围内改了又改回」的承重改动(净差为空 ⇒ 不计);合回分支名不取(点名覆盖已撤,无消费者)。
-        const [sha, ct] = lines[0].split("\x1f");
-        if (!HEX.test(sha || "") || sha.toLowerCase() !== head.toLowerCase()) return null;
-        let cnt = NaN;
-        try { cnt = Number(String(git(["rev-list", "--first-parent", "--count", `${anchor}..${head}`]) || "").trim()); } catch { /* 取不到 ⇒ 按 CAP+1 */ }
-        commits.push({ sha, at: /^\d+$/.test(ct || "") ? +ct * 1000 : null, files: keep(gitNameStatus(git, [anchor, head])), parents: [], branches: [],
-          aggregated: true, count: Number.isInteger(cnt) && cnt > CAP ? cnt : CAP + 1, ...(ancestor ? {} : { rewritten: true }) });
-      } else for (const ln of lines.reverse()) {
-        const [sha, ct, ps = "", subject = ""] = ln.split("\x1f");
-        if (!HEX.test(sha || "")) return null;
-        const parents = ps.split(/\s+/).filter((p) => HEX.test(p));
-        const files = keep(gitNameStatus(git, [`${sha}^1`, sha]));
-        const branches = [];
-        if (parents.length > 1) {
-          const m = /^Merge (?:remote-tracking )?branch '([^']+)'/.exec(subject);
-          if (m) branches.push(m[1]);
-          try {
-            for (const b of String(git(["branch", "--format=%(refname:short)", "--points-at", parents[1]]) || "").split("\n").map((s) => s.trim()).filter(Boolean)) {
-              if (!branches.includes(b)) branches.push(b);
-            }
-          } catch { /* 分支指针取不到 ⇒ 只用标题 */ }
-        }
-        commits.push({ sha, at: /^\d+$/.test(ct || "") ? +ct * 1000 : null, files, parents, branches, ...(ancestor ? {} : { rewritten: true }) });
-      }
-    }
-    let engineAnchorAt = null;
-    if (Array.isArray(pathspecs) && pathspecs.length) {
-      const at = (rev) => { const ct = String(git(["log", "--first-parent", "-1", "--format=%ct", rev, "--", ...pathspecs]) || "").trim(); return /^\d+$/.test(ct) ? +ct * 1000 : null; };
-      const xs = [at(full), ...(ancestor ? [] : [at(anchor)])].filter((x) => x !== null);
-      engineAnchorAt = xs.length ? Math.max(...xs) : null;
-    }
-    // 批 266:原样装入的闸引擎提交打标(见 vendoredEngineCommit);判不了一律不打标
-    if (engineRe instanceof RegExp) for (const c of commits) { try { if (vendoredEngineCommit(git, c, (p) => engineRe.test(p))) c.vendoredEngine = true; } catch { /* 不打标 */ } }
-    return { base: full, head, root, commits, engineAnchorAt };
-  } catch { return null; }
-}
-
-/** P 的 HEAD 基点(每会话一份:`.claude/.p-head/<会话 id>.json`,gitignore 面)。
- *  按会话分文件:同一 checkout 上别的会话结清不得替本会话推进基点。
- *  失效条件:无会话 id ⇒ 不读不写(P 回退语法判据)。 */
-const P_HEAD_DIR = ".claude/.p-head";
-const pHeadFile = (sid) => (typeof sid === "string" && /^[\w-]{1,128}$/.test(sid) ? `${P_HEAD_DIR}/${sid}.json` : null);
-function readPHead(sid) {
-  const p = pHeadFile(sid);
-  if (!p) return null;
-  try { const j = JSON.parse(fs.readFileSync(p, "utf8")); return typeof j.head === "string" && /^[0-9a-f]{40,64}$/i.test(j.head) ? j.head : null; }
-  catch { return null; }
-}
-/** 写基点。`head` = 读 git 事实那一刻的 HEAD(红队 a2a9f58b BP-6:原来在这里重新 `rev-parse HEAD`
- *  ⇒ 读事实与写基点之间落的提交永远不被审);不给才现取。 */
-function writePHead(sid, head, git = _gitHere) {
-  const p = pHeadFile(sid);
-  if (!p) return;
-  if (typeof head !== "string" || !/^[0-9a-f]{40,64}$/i.test(head)) head = String(git(["rev-parse", "HEAD"]) || "").trim();
-  if (!/^[0-9a-f]{40,64}$/i.test(head)) return;
-  fs.mkdirSync(P_HEAD_DIR, { recursive: true });
-  const tmp = `${p}.${process.pid}.tmp`;
-  try { fs.writeFileSync(tmp, JSON.stringify({ head, at: new Date().toISOString() })); fs.renameSync(tmp, p); }
-  finally { try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* 残骸不阻断 */ } }
-  // 30 天未动的会话基点顺手清掉(会话早已结束;残留只占盘,不影响判据)
-  try {
-    const old = Date.now() - 30 * 86400e3;
-    for (const n of fs.readdirSync(P_HEAD_DIR)) { const q = `${P_HEAD_DIR}/${n}`; if (fs.statSync(q).mtimeMs < old) fs.unlinkSync(q); }
-  } catch { /* 清理失败不影响 */ }
-}
-/** 基点:有基点文件用它;没有(会话第一次 Stop)⇒ 取**会话开始时刻**的 HEAD(reflog `HEAD@{时刻}`)。
- *  会话开始时刻 = 转录里第一条带时间戳的条目。取不到 ⇒ null(P 回退语法判据)。
- *  红队 a2a9f58b BP-2 附带:`HEAD@{早于 reflog 起点}` 带 -q 时**静默返回最老一条记录**(不报错)⇒ reflog 被截断时,
- *  会话开始到截断点之间的提交会落在基点之前、永不被审。现读 HEAD reflog 第一行:其时刻晚于会话开始、且不是建立记录
- *  (旧 sha 非全零;全零 = checkout 自此才有 HEAD,最老记录就是起点,照用)⇒ 当作取不到。读 reflog 的函数可注入(自测)。 */
-const _reflogFirstLine = (git) => {
-  const p = String(git(["rev-parse", "--git-path", "logs/HEAD"]) || "").trim();
-  if (!p) return "";
-  const fd = fs.openSync(p, "r");
-  try { const buf = Buffer.alloc(4096); const n = fs.readSync(fd, buf, 0, 4096, 0); return buf.toString("utf8", 0, n).split("\n")[0] || ""; }
-  finally { fs.closeSync(fd); }
-};
-/** reflog 取不到基点时的退路(红队 a9af71da BP-1 附):**未结清**的当前批的 `baseCommit`。
- *  红队 a07e98e9 BP-5(误拦):原从台账尾部倒找第一条 arm 行、不看其后的 clear 行 ⇒ 批已结清后的新会话拿已关批的基点
- *  ⇒ 整批提交算到新会话头上(现场 66803b1..HEAD 首父链 61 笔 ⇒ 聚合计 61)。现两处都认结清:
- *  · `batchBaseOfGoal(g)`:hook 已读的批状态(`ctx.batchGoal` / `readBatchGoal()`),`cleared` ⇒ null(生产调用点用它);
- *  · `batchBaseFromRows(rows)`:台账行,最后一条 arm 之后若有 clear 行 ⇒ null(默认退路,状态读不到时的兜底)。
- *  读不到 / 没有 / 坏 ⇒ null。 */
-export function batchBaseOfGoal(g) {
-  if (!g || typeof g !== "object" || g.cleared) return null;
-  return typeof g.baseCommit === "string" ? g.baseCommit : null;
-}
-export function batchBaseFromRows(rows) {
-  for (let i = (rows || []).length - 1; i >= 0; i--) {
-    let r; try { r = typeof rows[i] === "string" ? JSON.parse(rows[i]) : rows[i]; } catch { continue; }
-    if (r && r.action === "clear") return null;                 // 最后一次 arm 之后已结清 ⇒ 没有当前批
-    if (r && r.action === "arm") return typeof r.baseCommit === "string" ? r.baseCommit : null;
-  }
-  return null;
-}
-const _batchJournalBase = () => {
-  if (process.env.STOP_CLOSURE_SELFTEST === "1") return null;   // 自测隔离(同 readPLedger:测出来的东西不得取决于磁盘上碰巧有什么)
-  try { return batchBaseFromRows(fs.readFileSync(bgPath(".claude/.batch-goal.jsonl"), "utf8").trim().split("\n")); }
-  catch { return null; }                                          // 台账读不到 ⇒ 无退路
-};
-/** 退路 `batchBase`(可注入,自测):reflog 那支取不到(截断 / 读不懂 / 无时间戳 / HEAD@{} 解析不出)时,当前批的 `baseCommit`
- *  是 HEAD 祖先 ⇒ 用它当基点;否则维持 null(P 回退语法判据)。
- *  CEILING(登记残余):批基点晚于会话开始 ⇒ 会话开始到武装之间的提交不在 git 事实范围内(只剩语法面看);
- *  早于会话开始 ⇒ 范围更大(只会多看,方向偏严;超 60 笔走聚合)。 */
-export function pHeadBase(sid, entries, git = _gitHere, reflogFirst = _reflogFirstLine, batchBase = _batchJournalBase) {
-  if (!pHeadFile(sid)) return null;
-  const b = readPHead(sid);
-  if (b) return b;
-  const fromReflog = () => {
-    try {
-      const first = (entries || []).find((e) => e && typeof e.timestamp === "string" && Number.isFinite(Date.parse(e.timestamp)));
-      if (!first) return null;
-      const t0 = Date.parse(first.timestamp);
-      const d = new Date(t0).toISOString().replace("T", " ").replace(/\.\d+Z$/, " +0000");
-      const v = String(git(["rev-parse", "--verify", "-q", `HEAD@{${d}}`]) || "").trim();
-      if (!/^[0-9a-f]{40,64}$/i.test(v)) return null;
-      const m = /^([0-9a-f]{40,64}) [0-9a-f]{40,64} .*? (\d+) [+-]\d{4}(\t|$)/i.exec(String(reflogFirst(git) || ""));
-      if (!m) return null;                                         // reflog 读不懂 ⇒ 不知道够不够早 ⇒ 取不到
-      if (+m[2] * 1000 > t0 && !/^0+$/.test(m[1])) return null;   // 起点晚于会话开始且不是建立记录 ⇒ 被截断
-      return v;
-    } catch { return null; }
-  };
-  const v = fromReflog();
-  if (v) return v;
-  try {
-    const bb = typeof batchBase === "function" ? batchBase() : null;
-    if (typeof bb !== "string" || !/^[0-9a-f]{7,64}$/i.test(bb)) return null;
-    git(["merge-base", "--is-ancestor", bb, "HEAD"]);           // 非祖先 ⇒ 抛 ⇒ null
-    return bb;
-  } catch { return null; }
-}
-
-/** P 项分档的 diff 事实(批 257 条件 3;判据在 `lib/gate-difftier.mjs`):批基点到 HEAD **并上**基点到工作树的改动文件
- *  (提交后又在工作树还原的,两边任一处出现都算,红队 c3 BP-7 同族),带状态、改名的旧路径、新内容读不读得到。
- *  只在 P 真欠跨模型/联网时由 ctx.diffTier 惰性调用;只用 `--name-status`,不取全文(红队 c3 BP-8:逐文件 git show 会撞 hook 超时)。
- *  取不到(无基点、git 失败、文件过多)⇒ null(不分档)。git / exists 可注入(自测)。 */
-export function readDiffFacts(base, git = (args) => execFileSync("git", args, { encoding: "utf8", cwd: process.cwd(), timeout: 5000, maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], windowsHide: true }),
-  exists = (p) => fs.existsSync(p), readText = (p) => fs.readFileSync(p, "utf8")) {
-  if (typeof base !== "string" || !/^[0-9a-f]{7,64}$/i.test(base)) return null;
-  try {
-    const root = String(git(["rev-parse", "--show-toplevel"]) || "").trim();
-    if (!root) return null;
-    const files = [];
-    for (const range of [[base, "HEAD"], [base]]) {
-      for (const f of gitNameStatus(git, range)) {
-        files.push({ ...f, readable: /^[AM]/.test(f.status) ? exists(`${root}/${f.path}`) : false, head: range.length === 2 });
-      }
-    }
-    if (files.length > 600) return null;
-    // 文案类已撤(用户 10-10,D144):分档只看测试文件名,不取前后全文(逐文件 git show 也有撞 hook 超时的风险)。
-    void readText;
-    return { base, root, files };
-  } catch { return null; }
-}
+// (批 313:P 的 git 事实范围——原样装入的逐提交核对 vendoredEngineCommit、HEAD 移动事实 readHeadFacts、会话基点 .p-head 读写与 pHeadBase、
+//   批基点退路、diff 分档事实 readDiffFacts——随 P 改按内容指纹判一起删去;指纹、到场记录与原样装入的整树核对在 lib/gate-review.mjs。)
 
 /** 从台账行补「刚关掉那批」的条件。纯函数(不读盘),抽出来供自测直接喂行。
  *  从最后一条 arm 往回走:
@@ -1896,7 +1653,8 @@ export function liveCodexEnv(extra = {}) {
     //   先按文件 mtime 粗筛(记录在发起时写、终态时重写 ⇒ mtime ≥ startedAt,mtime < since 的必不合格)。
     //   每条附两样取证(r2):`top` = cwd 所在的 git 顶层(从 cwd 往上找第一个含 `.git` 的祖先,不起 git;剥 `\\?\` / `//?/`、
     //   能 realpath 就 realpath,失败不报错;找不到 ⇒ null);批 302 起不再附 `failLines`(P 只读 codex-run 写的结构化字段 `unavailable` / `binSource`)。
-    //   只取数不判:合格与否的判据唯一实现在 gate-rules 的 RULE_P._p.codexJobsEval。任何一份读不了 ⇒ 跳过,不抛。
+    //   只取数不判。批 313 起 P 不再经这里取作业记录(关账与收尾钩子都走 lib/gate-review.mjs 的 readJobRecords,判据在 RULE_P._p.crossEval);
+    //   生产路径已无调用者(只剩自测钉它的口径),下批可删。任何一份读不了 ⇒ 跳过,不抛。
     listJobs(q = {}) {
       const out = [], seen = new Set(), tops = new Map();
       const since = Number.isFinite(q.since) ? q.since : null;
@@ -2607,91 +2365,40 @@ export function dedupNotices(file, sid, notices, keyOf) {
   return out;
 }
 
-function readPLedger(sid) {
-  // 自测隔离(2026-08-26 实撞):readBatchGoal 有这道阀而本函数没有——真实 P 账爬满 5 笔当天,
-  // 夹具世界被磁盘真账污染,G 的用例凭空多出 P 命中(「测出来的东西取决于磁盘上碰巧有什么」,
-  // K 的同型教训第二次应验)。null=接了、账不存在=宽限语义,与注入约定一致。
-  if (process.env.STOP_CLOSURE_SELFTEST === "1") return null;
-  try { return pLedgerView(JSON.parse(fs.readFileSync(".claude/.p-ledger.json", "utf8")), sid); } catch { return null; }
-}
+// (批 313:P 的跨批持久账 .p-ledger.json 读写、按会话分账与收尾结算 settleP 删去。)
 
-// 批 284(交接单 20261028 第三条):P 的承重提交累计按会话分账 `bySid: {<会话号>: {n, at}}`——原来一个 `carriers` 全仓共用,
-//   A 会话攒了 4 笔、B 会话提交 1 笔就轮到 B 欠三通道。规则侧看到的 `carriers` 仍是一个数(本会话那一格),规则保持纯函数。
-//   旧账没有 bySid ⇒ 各会话从 0 起(一次性少计,漏放方向,按用户「误拦比漏放贵」接受)。去重用的 shas 跟着按会话分(每格封顶 200,codex 284-r1 附 1);
-//   顶层 shas 只为旧版读者保留并集;`hunted` 仍全仓共用(D11 按 sha 认账要跨会话)。
-const pSidKey = (sid) => (typeof sid === "string" && (/^[\w-]{8,80}$/.test(sid) || /^batch-[\w-]{1,40}$/.test(sid)) ? sid : "_");
-/** P 账的格键 = 会话号。
- *  批 284 曾按「本会话的批」分格(红队 284 终版 BP-3:按会话分格时一批拆到几个会话做就从 0 起),
- *  红队 4b92c89 BP-1 证它更坏:每开新批号就从 0 起,08-22 亲签的「跨批持久计账」整个失效 ⇒ 284b 退回按会话号。
- *  接受的漏放(用户「误拦比漏放贵」):换会话(交接续跑 / `/clear`)从 0 起;D11 两猎手那格不走宽限,不受影响。
- *  保留函数形状(g / foreign 不再参与),调用点与自测不必两改。 */
-export function pLedgerKey(_g, _foreign, sid) { return sid; }
-export function pLedgerView(j, sid) {
-  const by = j && j.bySid && typeof j.bySid === "object" && !Array.isArray(j.bySid) ? j.bySid : null;
-  const e = by ? by[pSidKey(sid)] : null;
-  // codex 284-r1 附 1:去重用的 shas 也按会话分——原来共用,A 的时刻窗口认领了 B 的提交并记进共用 shas,B 自己的那笔就永远被去重成 0
-  return { carriers: e && Number.isFinite(+e.n) ? Math.max(0, Math.floor(+e.n)) : 0,
-    shas: e && Array.isArray(e.shas) ? e.shas : [], hunted: j && Array.isArray(j.hunted) ? j.hunted : [],
-    // 批 297 r2:本会话那格上次结清的时刻(P 跨模型格的下界之一);没有 ⇒ 不加键
-    ...(e && typeof e.settledAt === "string" && e.settledAt ? { settledAt: e.settledAt } : {}) };
-}
-/** 写盘前与盘上现账合并(纯函数):本会话那一格换成新值,别的会话的格保留;shas / hunted 取并集(封顶 400)。
- *  盘上账是写之前**重读**的——两个会话的 Stop 交错时,后写的不再整份盖掉先写的(D52 写不半截之外的另一半;竞态窗口缩到读与 rename 之间)。
- *  格数封顶 50(按 at 留最新)。 */
-export function mergePLedger(disk, ledger, sid, now) {
-  const by = { ...(disk && disk.bySid && typeof disk.bySid === "object" && !Array.isArray(disk.bySid) ? disk.bySid : {}) };
-  by[pSidKey(sid)] = { n: ledger.carriers, shas: (Array.isArray(ledger.shas) ? ledger.shas : []).slice(-200), at: now,
-    ...(typeof ledger.settledAt === "string" && ledger.settledAt ? { settledAt: ledger.settledAt } : {}) };   // 批 297 r2
-  const keep = Object.keys(by).sort((a, b) => String((by[b] && by[b].at) || "").localeCompare(String((by[a] && by[a].at) || ""))).slice(0, 50);
-  const uni = (a, b) => [...new Set([...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])])].slice(-400);
-  return { carriers: ledger.carriers, bySid: Object.fromEntries(keep.map((k) => [k, by[k]])),
-    shas: uni(disk && disk.shas, ledger.shas), hunted: uni(disk && disk.hunted, ledger.hunted), at: now };
-}
-
-/** P 的收尾结算(唯一实现;live 路径落盘、自测直接喂):计账 + 基点推进。纯函数,不读写盘。
- *  返回 `{ ledger, advance, head }`:
- *    · ledger = 要写的账 `{carriers, shas, hunted}`(hunted:批 278 D173③,见 huntedShas),null = 不动账。三通道齐(动作面)⇒ 清零;否则累加 `tally(eCtx).n`
- *      (红队 a2a9f58b BP-1:与 detect 同一份取值——git 事实在 ⇒ 范围内带承重改动、未记过 sha 的提交数;
- *       原来这里是命令语法计数,`git add -A` / merge 合回计 0 ⇒ 宽限账永不涨)。`shas` 累积已计提交(封顶 400),去重用;
- *    · advance = 推进基点:**只在 git 事实非 null 且 P 无命中**时(BP-2:事实取不到时回退面沉默 ≠ 结清,推进会让之前欠的蒸发);
- *    · head = 推进到哪:git 事实读到的那个 HEAD(BP-6:不重新 rev-parse,读事实与写基点之间落的提交留给下一次审)。 */
-export function settleP(P, eCtx, eFindings, now) {
-  const prior = (eCtx.pLedger && eCtx.pLedger.carriers) || 0;
-  const priorShas = (eCtx.pLedger && Array.isArray(eCtx.pLedger.shas)) ? eCtx.pLedger.shas : [];
-  const t = P.tally(eCtx);
-  // ⚠️ **补账面必须与规则面同一张脸**(2026-08-22 用户追问「搜索结果打算干啥」逼出的反思
-  //   当场逮到:规则认「窗口∪本轮」,补账原来只认「单轮三通道齐」⇒ 通道分散跑时
-  //   账永不清零,爬满后窗口一滑走就全额讨税——教科书 reset 病长在自己刚写的代码里)。
-  //   天花板写明:窗口里的旧一轮通道在滑出前可能多次抵账(有界宽松,上限=400 条窗口),方向是少收税。
-  // codex 185「你没问到」3 / 派出方 a27628dd 口径⑤:计账与判据同一取值池、同一谓词(`channelsMet`;BP-8 的点名抵账已撤)。
-  const met = P.channelsMet(eCtx);
-  const allThree = met.every(Boolean);
-  // 批 285(D149⑦,误拦):detect 经 tierFilter(轻档 = 本批承重改动全是测试文件 ⇒ 免跨模型 / 外部先例),这里原不经过 ⇒
-  //   轻档批 detect 放行、账却照涨(测试文件提交也计),下一个非轻档批更早撞阈值。现:缺的只有两条软通道且 tierFilter
-  //   把它们全免掉 ⇒ 本次**不累加**(账冻结在 prior,不清零)。没照分诊草图「当作齐了清零」:清零会把窗口外累计的
-  //   非轻档承重提交一并免掉(新漏放);冻结只停掉轻档提交自己的计数。代价:轻档批里夹着的、tierFilter 认作覆盖到的
-  //   非测试承重提交——不存在(coversWrites 要求全部承重写入都在轻档 diff 里),故无新漏放面。
-  let tierExempt = false;
-  if (!allThree && typeof P.tierFilter === "function" && P.SOFT_CH instanceof RegExp) {
-    const miss = P.CH.map((ch, i) => (met[i] ? null : { ch: ch.key })).filter(Boolean);
-    if (miss.every((h) => P.SOFT_CH.test(String(h.ch)))) { try { tierExempt = P.tierFilter(eCtx, miss).length === 0; } catch { tierExempt = false; } }
-  }
-  const next = allThree ? 0 : tierExempt ? prior : prior + t.n;
-  const shas = [...new Set([...priorShas, ...t.shas])].slice(-400);
-  // 批 278(D173③):两猎手覆盖到的改闸提交按 sha 记进共用账,别的会话的 D11 判定按 sha 认(判据唯一实现 `huntedShas`)
-  const priorHunted = (eCtx.pLedger && Array.isArray(eCtx.pLedger.hunted)) ? eCtx.pLedger.hunted : [];
-  let newHunted = [];
-  try { newHunted = typeof P.huntedShas === "function" ? P.huntedShas(eCtx) : []; } catch { newHunted = []; }
-  const hunted = [...new Set([...priorHunted, ...newHunted])].slice(-400);
-  // 批 297 r2(红队 BP-1 / 误拦猎手 FB-3):记下本会话 P 账上次结清(三通道齐、清零)的时刻,P 跨模型格在本批没武装时拿它当
-  //   作业记录的下界。结清 ⇒ 记此刻;没结清 ⇒ 沿用旧值;从没结清过 ⇒ 不加键(账形状与旧版逐字同)。
-  const priorSettled = eCtx.pLedger && Number.isFinite(eCtx.pLedger.settledAt) ? new Date(eCtx.pLedger.settledAt).toISOString() : null;
-  const settledAt = allThree ? new Date(Number.isFinite(now) ? now : Date.now()).toISOString() : priorSettled;
-  const ledger = (next !== prior || allThree || shas.length !== priorShas.length || hunted.length !== priorHunted.length)
-    ? { carriers: next, shas, hunted, ...(settledAt ? { settledAt } : {}) } : null;
-  const f = P.facts(eCtx);
-  const advance = !!f && !eFindings.some((x) => x && x.id === "P");
-  return { ledger, advance, head: f && typeof f.head === "string" ? f.head : null };
+/** 批 313:把转录里「回件已经到了」的合格派单记进主检出的到场记录(`.claude/.review-ledger.jsonl`,lib/gate-review.mjs)。
+ *  认法唯一实现在 RULE_P._p.arrivals / qualify(子代理类型;两只猎手绑定闸文件 / 规则 id / diff,误拦猎手另要单一合格的 `--base`;
+ *  派单里恰好一个 `--fp <指纹>`;续派 SendMessage 算一次新的调用)。这里只做取数(git 解析 base、base 那棵树的指纹)、去重与落账。
+ *  指纹取派单里写的,**不**在这里现算「当时的指纹」(同一回合审完又改、审的是别的工作树,现算都对不上)。
+ *  幂等:同一次调用(tool_use 号)只记一行——钩子一回合可能跑多次、换了钩子版本后重扫同一会话,都不重复。
+ *  先不起 git 预筛一遍(没有带指纹、回件已到的候选 ⇒ 什么都不做)。返回 `{ added, error? }`;o 可注入 info / ledger / resolveRev / fpOfRev(自测)。 */
+export function recordReviewArrivals(entries, sid, o = {}) {
+  const P = RULES.find((r) => r.id === "P")?._p;
+  if (!P || typeof P.arrivals !== "function" || !Array.isArray(entries) || !entries.length) return { added: 0 };
+  const cand = P.arrivals(entries, {});
+  if (!cand.length) return { added: 0 };
+  const info = o.info || repoInfo(o.dir || process.cwd());
+  if (!info) return { added: 0, error: "不在 git 仓里(或 git 跑不起来),到场记录没地方落" };
+  const file = o.ledger || ledgerFile(info);
+  const led = readLedger(file);
+  const skip = new Set(led.rows.filter((r) => r.kind === "review" && r.origin && typeof r.origin.tool === "string").map((r) => r.origin.tool));
+  if (cand.every((c) => skip.has(c.origin.tool))) return { added: 0 };
+  const memo = new Map();
+  const resolveRev = o.resolveRev || ((r) => {
+    if (!memo.has(r)) {
+      let v = null;
+      try { v = String(execFileSync("git", ["rev-parse", "--verify", "--quiet", `${r}^{commit}`], { cwd: info.top, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true }) || "").trim() || null; } catch { v = null; }
+      memo.set(r, v);
+    }
+    return memo.get(r);
+  });
+  const fpOfRev = o.fpOfRev || ((sha) => { const f = treeFiles(info.top, sha); return f ? combineFp(f) : null; });
+  const rows = P.arrivals(entries, { resolveRev, fpOfRev, skip }).map((x) => ({ v: 1, kind: "review", cell: x.cell, fp: x.fp,
+    at: new Date(Number.isFinite(x.at) ? x.at : Date.now()).toISOString(), origin: { ...x.origin, ...(typeof sid === "string" && sid ? { sid } : {}) }, by: "stop-hook" }));
+  if (!rows.length) return { added: 0 };
+  const w = appendLedger(file, rows);
+  return w.ok ? { added: rows.length } : { added: 0, error: w.error };
 }
 
 let _trackedCache;
@@ -2887,7 +2594,8 @@ const _fpAuditForSelfTest = process.argv.includes("--self-test")
   ? await import("./fp-audit.mjs").catch(() => null) : null;
 // D1/批 102:两份台账的追加改走行级 hash 链(完整性告警;担保边界见 ledger-chain 头注)
 import { ledgerAppend, verifyFile as ledgerVerify } from "./lib/ledger-chain.mjs";
-import { readTouched, selfTest as touchSelfTest } from "./lib/gate-touch.mjs";   // 批 279「修闸 tag」
+import { selfTest as touchSelfTest } from "./lib/gate-touch.mjs";   // 批 279「修闸 tag」(批 313 起 P 不读它的账了,只剩它自己的自测)
+import { gatherReviewFacts, repoInfo, ledgerFile, readLedger, appendLedger, treeFiles, combineFp } from "./lib/gate-review.mjs";   // 批 313:P 的指纹与到场记录
 // 批 299 / 299b:写入三态观测(287 设计 2.5;判法见 299b-design)。本文件只把观测落账(.claude/.write-state.jsonl),不改任何规则的判决
 import { observeWrites, collectInterval, ledgerRow as writeStateRow, selfTest as writeStateSelfTest } from "./lib/write-state.mjs";
 // 批 305:「只提示」延后到下一条用户消息送达(寄存端在 emit();取走端在 hook-start-gate.mjs)
@@ -3170,8 +2878,6 @@ export function run(transcriptPath, ctx = {}) {
       //   且旧的产出已被 `kept` 丢掉 ⇒ 标准的「两边都不响」,而 emit 会打印
       //   「收尾闸:全跑,无命中。」——与真·全过逐字节相同。
       //   `gate-ctx.mjs` 早就备好了 `extra.lastAssistantMessage` 这个入口,缝没接。
-      // P 账的格键(284b 退回会话号,见 pLedgerKey 头注)
-      const _pKey = pLedgerKey(null, false, ctx.sessionId);
       const eCtx = buildCtx(turn, {
         // tracked / justAdded(grill A3:少了它「取证时机前移」原样失效)/ preExisted(D56)/
         //   checkoutOf + trackedIn + hookCheckout(批 255:按目标 checkout 取追踪集)——全部来自 `isNewEvidence`
@@ -3220,22 +2926,9 @@ export function run(transcriptPath, ctx = {}) {
             return tbs ? { ...g, turnBatchStart: tbs } : g;
           } catch { return g; }
         })(),
-        // P 的跨批持久计账(2026-08-22 亲签「改吧」):同 batchGoal 的注入纪律——
-        //   hook 读一次、规则纯函数;账文件在 gitignore 面;夹具经 ctx.pLedger 精确控制。
-        pLedger: ctx.pLedger !== undefined ? ctx.pLedger : readPLedger(_pKey),
-        // 批 279「修闸 tag」:只在实时路径读(离线回放读到的是今天的账,套到历史轮上是错配 ⇒ undefined ⇒ P 保持旧判法)
-        gateTouched: ctx.gateTouched !== undefined ? ctx.gateTouched
-          //   账路径按本脚本位置算绝对路径(红队 279 终版附注 4:chdir 失败时相对路径会读到别处 ⇒ ENOENT ⇒ 误判「没碰过」)
-          //   不认改道变量(红队 279 复审 BP-2;自测与回放走注入的 ctx.gateTouched)
-          : (ctx.live && process.env.STOP_CLOSURE_SELFTEST !== "1" ? readTouched(fileURLToPath(new URL("../.claude/.gate-touch.jsonl", import.meta.url)), ctx.sessionId) : undefined),
         // DP 的部署欠账事实(2026-09-12 批 202):同一注入纪律——hook 读一次、规则纯函数。
         //   **只在实时路径读**:离线回放读到的是「现在」的 reflog,套到历史轮上是错配 ⇒ 保持 undefined,DP 退回解析判法。
         debtFacts: ctx.debtFacts !== undefined ? ctx.debtFacts : (ctx.live ? readDebtFacts(process.cwd()) : undefined),
-        // P 的 diff 分档事实(批 257 条件 3):惰性,只在实时路径接——离线回放拿到的是「现在」的工作树,套到历史轮上是错配。
-        diffTier: ctx.diffTier !== undefined ? ctx.diffTier
-          : (ctx.live ? () => { const g = ctx.batchGoal !== undefined ? ctx.batchGoal : readBatchGoal(); return readDiffFacts(g && g.baseCommit); } : undefined),
-        // P 的 HEAD 移动事实(红队 a27628dd):惰性,只在实时路径接(离线回放拿到的是「现在」的 HEAD,套到历史轮上是错配 ⇒
-        //   undefined ⇒ P 回退命令语法判据)。基点 = 本会话上次 P 结清时的 HEAD,没有就取会话开始时刻的 HEAD(reflog)。
         // 批 266(codex 266-r2 §1):误拦猎手 `--base <ref>` 的 ref 解析(只在实时路径;缓存;取不到 ⇒ null)
         resolveRev: ctx.resolveRev !== undefined ? ctx.resolveRev : (ctx.live ? (() => {
           const memo = new Map();
@@ -3246,13 +2939,6 @@ export function run(transcriptPath, ctx = {}) {
             memo.set(r, v); return v;
           };
         })() : undefined),
-        headFacts: ctx.headFacts !== undefined ? ctx.headFacts
-          : (ctx.live ? () => {
-            const pp = RULES.find((r) => r.id === "P")?._p;
-            // 退路批基点取 hook 已有的批状态(带 cleared;a07e98e9 BP-5):已结清 ⇒ 无退路,不拿已关批的基点
-            const batchBase = () => batchBaseOfGoal(ctx.batchGoal !== undefined ? ctx.batchGoal : readBatchGoal());
-            return readHeadFacts(pHeadBase(ctx.sessionId, _allEntriesCache, undefined, undefined, batchBase), undefined, pp ? pp.ENGINE_PATHSPECS : [], pp ? pp.ENGINE_REL : null);
-          } : undefined),
         // ⚠️ **跨轮窗口必须真的传进来**(2026-08-20 实撞)。
         //   `ctx.window()` 从落地起就没被生产路径喂过 `priorEntries` ⇒ **恒为 null**,
         //   于是 I 项那条「取证窗口放宽到批窗口」的修法是**死代码**,我改完当轮它照样拦我。
@@ -3264,25 +2950,11 @@ export function run(transcriptPath, ctx = {}) {
         //   窗口取**上一个回合边界之前的若干轮**,按条数封顶控成本;
         //   取不到 ⇒ 不传(`window()` 仍返回 null,规则侧 fail-closed,与原行为一致)。
         priorEntries: ctx.priorEntries !== undefined ? ctx.priorEntries : _priorWindow(turn),
-        // 批 297(D203):P 跨模型格认 codex-run 自己写的作业记录(<tmpdir>/codex-run-jobs/*.json;判据在 RULE_P._p.codexJobHits)。
-        //   惰性:只在 P 真要判该格时读。根 = 本脚本所在 checkout(worktree 里跑时规则侧剥成主根)。
-        //   自测隔离(STOP_CLOSURE_SELFTEST=1,gate-replay 回放同此)不读盘 ⇒ undefined ⇒ 该格只剩 MCP 通路
-        //   (测出来的东西不得取决于磁盘上碰巧有什么;回放读数因此对该格偏严,见批 297 报告)。
-        //   上界 `upper`(r2,红队 BP-3/BP-4、codex §3):实时 = Stop 此刻;离线 --audit / --dry-run = 本轮最晚条目时刻
-        //   (取不到 ⇒ null ⇒ 一条都不认)。判据在规则侧(startedAt 与终态时刻都不得晚于 upper)。
-        //   目录集 = hook 自己的作业目录 ∪ A 账从转录里收的 CODEX_LOG 目录(r2,误拦猎手 FB-6;与 A 同一套)。
-        codexJobs: ctx.codexJobs !== undefined ? ctx.codexJobs
-          : (process.env.STOP_CLOSURE_SELFTEST === "1" ? undefined : (() => {
-            const root = fileURLToPath(new URL("..", import.meta.url));
-            let upper = null;
-            if (ctx.live) upper = Date.now();
-            else {
-              const ts = (Array.isArray(turn) ? turn : []).map((e) => Date.parse(String((e && e.timestamp) || ""))).filter(Number.isFinite);
-              upper = ts.length ? Math.max(...ts) : null;
-            }
-            const dirs = cx && Array.isArray(cx.jobDirs) ? cx.jobDirs : [];
-            return (since) => ({ root, upper, jobs: liveCodexEnv().listJobs({ since, dirs }) });
-          })()),
+        // 批 313:P 的判定事实(lib/gate-review.mjs gatherReviewFacts;工作树现状的指纹、主检出的到场记录、作业记录)。惰性:P 判时才取。
+        //   只在实时路径接(离线回放拿到的是「现在」的工作树,套到历史轮上是错配);自测与回放进程(STOP_CLOSURE_SELFTEST=1)不读盘 ⇒ undefined。
+        reviewFacts: ctx.reviewFacts !== undefined ? ctx.reviewFacts
+          : (ctx.live && process.env.STOP_CLOSURE_SELFTEST !== "1" ? () => gatherReviewFacts({ dir: process.cwd(), mode: "worktree",
+            batch: ctx.batchGoal !== undefined ? ctx.batchGoal : readBatchGoal() }) : undefined),
         // 批 285 D143⑫:只供 gate-ctx 的「轮开口滚出窗口」远端续扫(W 的用户免审);调用方自带 priorEntries(夹具)时不给
         ...(ctx.priorEntries !== undefined ? {} : { priorScanEntries: _priorScan(turn) }),
       });
@@ -3302,37 +2974,12 @@ export function run(transcriptPath, ctx = {}) {
             inv.slice(0, 6).map((x) => `      · ${x}`).join("\n") +
             `\n      这不是某一轮的问题,是**规则表自身坏了** —— 先修它,别继续跑。` });
       }
-      // P 的收尾结算(只在生产形态 `live`;离线/自测/回放不落——分母纪律同 .gate-alerts):计账 + 基点推进。
-      //   取值与判据唯一实现在 `settleP`(纯函数,自测直接喂);这里只落盘。
-      //   计账:三通道齐(动作面)⇒ 清零;否则累加 `tally`(git 事实在 ⇒ 范围内未记过账的承重提交数,红队 a2a9f58b BP-1)。
-      //   基点:**只在 git 事实非 null 且 P 无命中(结清)时**推进到读事实那一刻的 HEAD(BP-2 / BP-6)。
-      //   P 欠着(含 UNKNOWN)或事实取不到 ⇒ 基点不动 ⇒ 下一次 Stop 仍看得见这些提交,义务不会因换了一轮而蒸发。
-      let _settle = null;
+      // 批 313:到场记录(只在生产形态 `live`;离线 / 自测 / 回放不落)。扫**整份转录**:晚到的钩子版本也能从同一会话补记
+      //   (猎手在合并前派出、那时跑的是旧钩子)。认法与去重见 recordReviewArrivals;写不了只出声,不影响闸。
       if (live) try {
-        const _P = RULES.find((r) => r.id === "P")?._p;
-        if (_P) _settle = settleP(_P, eCtx, eFindings);
-      } catch { /* 结算算不出 ⇒ 账与基点都不动(下轮读到旧值只会更严) */ }
-      // codex 257-p-gitfacts-r2 补:账写失败而基点照推 ⇒ 已越过的提交下轮不再在范围里、也没进账 ⇒ 少计(漏放)。
-      //   故账要写而没写成 ⇒ 基点不推进(下轮仍看得见这些提交,tally 按 sha 去重,不会重计)。
-      let _ledgerOk = true;
-      if (live && _settle && _settle.ledger) try {
-        _ledgerOk = false;
-        // D52(批 104):裸 writeFileSync=截断后写,崩在中间读者见半文件;换 tmp+rename 原子写
-        //   (同 batch-goal atomicWrite 的形)。读-改-写竞态半条:并发 Stop 仅在双写会话违规时
-        //   存在,姿态见 104 威胁模型呈签件;此处只修「写不半截」这一确定收益。
-        const tmpP = `.claude/.p-ledger.json.${process.pid}.tmp`;
-        try {
-          let disk = null;
-          try { disk = JSON.parse(fs.readFileSync(".claude/.p-ledger.json", "utf8")); } catch { disk = null; }
-          fs.writeFileSync(tmpP, JSON.stringify(mergePLedger(disk, _settle.ledger, _pKey, new Date().toISOString())));
-          fs.renameSync(tmpP, ".claude/.p-ledger.json");
-          _ledgerOk = true;
-        } finally { try { if (fs.existsSync(tmpP)) fs.unlinkSync(tmpP); } catch { /* 残骸不阻断 */ } }
-      } catch { /* 账写不了不影响闸;_ledgerOk=false ⇒ 下面不推进基点 */ }
-      //   基点写不了 ⇒ 下次仍用旧基点(只会多看提交,方向 fail-closed)。
-      if (live && _settle && _settle.advance && _ledgerOk) try {
-        writePHead(ctx.sessionId, _settle.head);
-      } catch { /* 基点写不了不影响闸 */ }
+        const rr = recordReviewArrivals(_allEntriesCache, ctx.sessionId);
+        if (rr.error) process.stderr.write("LEDGER-WRITE-FAILED(.review-ledger): " + rr.error + "\n");
+      } catch (e) { try { process.stderr.write("LEDGER-WRITE-FAILED(.review-ledger): " + safeErrMsg(e) + "\n"); } catch { /* 空 */ } }
       // ── 批 299 / 299b:写入三态观测落账(287 设计 2.5;判法见 clipboard/299b-design.md)。**只落账**:不进 eFindings、不碰 ctx、
       //   任何规则都不读它 ⇒ 判决不变(回放新增 0、解除 0)。只在实时主 Stop 跑(SubagentStop 走文件末尾自己的分支,不到这里;
       //   离线回放 / 自测不带 live)。动作区间由 write-state 的 collectInterval 从**整份转录**里收(起点 = 「上一次放行的 Stop 之后」与「最后一条用户亲口消息」中较早者,见 299b-design 5c-②;整份转录有任何坏行即不完整);
@@ -3891,8 +3538,9 @@ function selfTest() {
     { name: "G v2 命中:触闸机件提交而无自测动作(④)",
       lines: [U("go"), A("改闸,提交", [
         { name: "Edit", input: { file_path: "/repo/scripts/hook-stop-closure.mjs" } },
-        // 2026-09-07 起 P 也响:闸引擎提交无绑定红队 ⇒ 不计宽限(D11 独立于宽限)
-        { name: "Bash", input: { command: "git commit -m x" } }])], want: ["G", "K0", "P"] },
+        // 2026-09-07 起 P 也响(闸引擎提交无绑定红队);批 313 起 P 按内容指纹判、事实只在实时路径注入 ⇒ 这里(没注入)P 不响,
+        //   欠不欠审改由 RULE_P.cases 的 reviewFacts 夹具与 batch-goal 自测「313」各条钉
+        { name: "Bash", input: { command: "git commit -m x" } }])], want: ["G", "K0"] },
     { name: "G 不命中:没提交", lines: [U("go"), A("改完了", ["Edit"])], want: [] },
     // I:纪律 32 闸化——新建载体必须留工具面扫描痕迹
     { name: "I 阻断:新建 agent 未留扫描痕迹",
@@ -5344,117 +4992,10 @@ function selfTest() {
       hp("连撞:排队消息同样清零(v5 红队 BP-4)", cb(blk("s1"), blk("s2"), blk("s3"), q, blk("s4")), 1);
       hp("连撞:进行中的那次不计", cb(blk("s1"), [L(att("s2"))]), 1);
     }
-    // ── 批 257 条件 3:diff 分档事实的读取(git 注入)──
+    // (批 313:P 的 diff 分档事实 readDiffFacts 随分档删去;判据模块 lib/gate-difftier.mjs 自己的自测照跑。)
+    // ── 收尾钩子杂项零件(批 313 前这一块先测 P 的 HEAD 移动事实,已删)──
     {
-      // 两次 diff:基点..HEAD 与 基点..工作树(后者只多出一个未提交的 D)
-      const git = (a) => a[0] === "rev-parse" ? "/repo\n"
-        : a[2] === "diff" ? "M\0docs/laws/collab.md\0R100\0scripts/a.mjs\0scripts/b.mjs\0A\0scripts/x.test.mjs\0" + (a.includes("HEAD") ? "" : "D\0AGENTS.md\0")
-        : "";
-      const f = readDiffFacts("66803b1b2b", git, (p) => !/AGENTS/.test(p));
-      hp("diff 事实:两段范围并起来、改名取新路径并留旧路径", f && f.files.map((x) => `${x.status}:${x.path}${x.oldPath ? "<" + x.oldPath : ""}`).join(" "),
-        "M:docs/laws/collab.md R100:scripts/b.mjs<scripts/a.mjs A:scripts/x.test.mjs M:docs/laws/collab.md R100:scripts/b.mjs<scripts/a.mjs A:scripts/x.test.mjs D:AGENTS.md");
-      hp("diff 事实:带仓根、A/M 记新内容读不读得到", f && `${f.root}|${f.files[2].readable}|${f.files[6].readable}`, "/repo|true|false");
-      hp("diff 事实:基点不合法 ⇒ null(不分档)", readDiffFacts("HEAD~1; rm", git), null);
-      hp("diff 事实:git 失败 ⇒ null", readDiffFacts("66803b1b2b", () => { throw new Error("x"); }), null);
-    }
-    // ── 红队 a27628dd:P 的 HEAD 移动事实(git 注入)──
-    {
-      const A = "a".repeat(40), B = "b".repeat(40), C = "c".repeat(40), M = "d".repeat(40), X = "e".repeat(40);
-      const RS = "\x1f";
-      // 默认:祖先情形,首父链 C(法典)→ M(合回 worktree-agent-x,第二父 X,对第一父带进闸改动)
-      const defRev = `${M}${RS}1760000100${RS}${C} ${X}${RS}Merge branch 'worktree-agent-x'——合回\n${C}${RS}1760000000${RS}${A}${RS}改法典\n`;
-      const mk = ({ ancestor = true, revlist = defRev, count = "", mb = B, diff = {}, log = {}, pointsAt = "worktree-agent-x\nother\n" } = {}) => {
-        const seen = [];
-        const git = (a) => {
-          seen.push(a.join(" "));
-          if (a[0] === "rev-parse" && a[1] === "--show-toplevel") return "/repo\n";
-          if (a[0] === "rev-parse" && a[1] === "HEAD") return M + "\n";
-          if (a[0] === "rev-parse" && a[1] === "--verify") return A + "\n";
-          if (a[0] === "merge-base" && a[1] === "--is-ancestor") { if (!ancestor) throw new Error("1"); return ""; }
-          if (a[0] === "merge-base") return mb + "\n";
-          if (a[0] === "rev-list") return a.includes("--count") ? count : revlist;
-          if (a[0] === "branch") return pointsAt;
-          if (a[2] === "diff") {
-            const r = a.slice(6, -1).join("..");
-            if (r in diff) return diff[r];
-            return r === `${C}^1..${C}` ? "M\0docs/laws/collab.md\0"
-              : r === `${M}^1..${M}` ? "M\0scripts/lib/gate-rules.mjs\0" : "";     // merge:对第一父的改动
-          }
-          if (a[0] === "log") return (log[a[4]] ?? "1759999000") + "\n";
-          return "";
-        };
-        return { git, seen };
-      };
-      const specs = ["scripts/hook-stop-closure.mjs"];
-      const { git, seen } = mk();
-      const f = readHeadFacts("aaaaaaa", git, specs);
-      hp("HEAD 事实:首父链提交按时间正序、merge 取对第一父的改动",
-        f && f.commits.map((c) => `${c.sha[0]}@${c.at}:${c.files.map((x) => x.path).join(",")}`).join(" "),
-        "c@1760000000000:docs/laws/collab.md d@1760000100000:scripts/lib/gate-rules.mjs");
-      hp("HEAD 事实:合回提交带分支名(标题 ∪ 第二父的分支指针)与父提交,普通提交分支名为空(a2a9f58b BP-8)",
-        f && f.commits.map((c) => `${c.parents.length}:${c.branches.join("+")}`).join(" "), "1: 2:worktree-agent-x+other");
-      hp("HEAD 事实:分支指针查的是第二父", seen.includes(`branch --format=%(refname:short) --points-at ${X}`), true);
-      hp("HEAD 事实:head 透传(BP-6 写基点用它)", f && f.head, M);
-      hp("HEAD 事实:engineAnchorAt 取范围起点的闸引擎提交时刻(带 pathspec)", f && f.engineAnchorAt, 1759999000000);
-      hp("HEAD 事实:engineAnchorAt 的 git log 从基点起、带 pathspec", seen.some((s) => s === `log --first-parent -1 --format=%ct ${A} -- scripts/hook-stop-closure.mjs`), true);
-      // ── 非祖先(a2a9f58b BP-9 / BP-3)── merge-base = B;HEAD 上只有 M 一笔新提交
-      const nonAnc = (o) => mk({ ancestor: false, revlist: `${M}${RS}1760000200${RS}${B}${RS}x\n`, ...o });
-      // BP-9:基点 A 带闸改动,reset --hard 回 B 再提交业务 ⇒ 树差 A..M 里有被撤掉的闸文件,但 M 自己只改了 src
-      const rst = readHeadFacts("aaaaaaa", nonAnc({ diff: { [`${M}^1..${M}`]: "M\0src/a.ts\0", [`${A}..${M}`]: "M\0scripts/lib/gate-rules.mjs\0M\0src/a.ts\0" } }).git, specs);
-      hp("HEAD 事实 BP-9:reset 后提交业务 ⇒ 只算 merge-base..HEAD 的改动(撤掉的闸文件不算)",
-        rst && rst.commits.map((c) => `${c.rewritten}:${c.files.map((x) => x.path).join(",")}`).join(" "), "true:src/a.ts");
-      // amend 只改提交信息:M 对其父的改动 = 原闸改动,但 A..M 树差为空 ⇒ 无改动
-      const msgOnly = readHeadFacts("aaaaaaa", nonAnc({ diff: { [`${M}^1..${M}`]: "M\0scripts/lib/gate-rules.mjs\0", [`${A}..${M}`]: "" } }).git, specs);
-      hp("HEAD 事实:只改信息的 amend ⇒ 提交在、改动为空", msgOnly && msgOnly.commits.map((c) => c.files.length).join(","), "0");
-      // BP-3:amend 进新闸改动 ⇒ 改动正好是新那处;切点取 base(A)链上最后一次闸改动与 merge-base 两者较晚
-      const am = nonAnc({ diff: { [`${M}^1..${M}`]: "M\0scripts/lib/gate-rules.mjs\0M\0docs/a.md\0", [`${A}..${M}`]: "M\0scripts/lib/gate-rules.mjs\0" },
-        log: { [A]: "1760000050", [B]: "1759999000" } });
-      const amf = readHeadFacts("aaaaaaa", am.git, specs);
-      hp("HEAD 事实 BP-3:amend 进新闸改动 ⇒ 只留与基点真有差的路径", amf && amf.commits.map((c) => c.files.map((x) => x.path).join(",")).join(" "), "scripts/lib/gate-rules.mjs");
-      hp("HEAD 事实 BP-3:非祖先时切点取 base 自身链上的闸改动时刻(不因 merge-base 更早而放宽)", amf && amf.engineAnchorAt, 1760000050000);
-      hp("HEAD 事实:基点非祖先、无新提交(reset 回退)⇒ 无提交", readHeadFacts("aaaaaaa", mk({ ancestor: false, mb: M }).git, specs)?.commits.length, 0);
-      // 红队 a9af71da BP-1:范围超 60 ⇒ 原返回 null(基点永不推进、P 永久退回语法面);现整段当一笔聚合提交
-      const big = (first) => Array.from({ length: 61 }, (_, i) => `${i === 0 ? first : String(i % 10).repeat(40)}${RS}1760000300${RS}${RS}x\n`).join("");
-      const aggDiff = { [`${A}..${M}`]: "M\0scripts/lib/gate-rules.mjs\0M\0src/a.ts\0" };
-      const agg = readHeadFacts("aaaaaaa", mk({ revlist: big(M), count: "75\n", diff: aggDiff }).git, specs);
-      hp("HEAD 事实 a9af71da BP-1:范围超 60 ⇒ 不再 null,整段当一笔聚合提交(sha=HEAD、count、at=HEAD、改动=范围净差)",
-        agg && agg.commits.map((c) => `${c.sha[0]}:${c.aggregated}:${c.count}:${c.at}:${c.files.map((x) => x.path).join(",")}`).join(" "),
-        "d:true:75:1760000300000:scripts/lib/gate-rules.mjs,src/a.ts");
-      hp("HEAD 事实 a9af71da BP-1:聚合时 engineAnchorAt 照旧算", agg && agg.engineAnchorAt, 1759999000000);
-      hp("HEAD 事实 a9af71da BP-1:count 取不到 ⇒ 按 61(只会多计)",
-        readHeadFacts("aaaaaaa", mk({ revlist: big(M), count: "garbage", diff: aggDiff }).git, specs)?.commits[0].count, 61);
-      hp("HEAD 事实 a9af71da BP-1:首父链第一行不是 HEAD(读的过程中 HEAD 动了)⇒ null",
-        readHeadFacts("aaaaaaa", mk({ revlist: big("0".repeat(40)), count: "75" }).git, specs), null);
-      hp("HEAD 事实 a9af71da BP-1:非祖先聚合 ⇒ 净差只留与基点真有差的路径",
-        readHeadFacts("aaaaaaa", mk({ ancestor: false, revlist: big(M), count: "70", diff: { [`${B}..${M}`]: "M\0scripts/lib/gate-rules.mjs\0M\0src/a.ts\0", [`${A}..${M}`]: "M\0src/a.ts\0" } }).git, specs)
-          ?.commits.map((c) => `${c.rewritten}:${c.files.map((x) => x.path).join(",")}`).join(" "), "true:src/a.ts");
-      hp("HEAD 事实:基点不合法 ⇒ null", readHeadFacts("HEAD; rm", git, specs), null);
-      hp("HEAD 事实:git 失败 ⇒ null", readHeadFacts("aaaaaaa", () => { throw new Error("x"); }, specs), null);
-      hp("HEAD 事实:不给 pathspec ⇒ engineAnchorAt 为 null(不拿基点自身时刻冒充)", readHeadFacts("aaaaaaa", mk().git, [])?.engineAnchorAt, null);
-      // 基点:无基点文件 ⇒ 取会话开始时刻的 HEAD(reflog);reflog 起点晚于会话开始且非建立记录 ⇒ 取不到(a2a9f58b BP-2)
-      const rl = [];
-      const g2 = (a) => { rl.push(a.join(" ")); return B + "\n"; };
-      const rfl = (old, ts) => () => `${old} ${B} Some One <a@b.c> ${ts} +0800\tcommit: x`;
-      const early = rfl("1".repeat(40), 1700000000), late = rfl("1".repeat(40), 1800000000), born = rfl("0".repeat(40), 1800000000);
-      hp("HEAD 基点:无基点文件 ⇒ reflog 取会话开始时的 HEAD", pHeadBase("selftest-no-such-session", [{ type: "x" }, { timestamp: "2026-10-10T08:00:00.123Z" }], g2, early), B);
-      hp("HEAD 基点:reflog 查询用会话开始时刻", rl[0], "rev-parse --verify -q HEAD@{2026-10-10 08:00:00 +0000}");
-      hp("HEAD 基点 BP-2:reflog 被截断(起点晚于会话开始)⇒ null(-q 会静默给最老记录)",
-        pHeadBase("selftest-no-such-session", [{ timestamp: "2026-10-10T08:00:00Z" }], g2, late), null);
-      hp("HEAD 基点:reflog 起点是建立记录(旧 sha 全零)⇒ 最老记录就是起点,照用",
-        pHeadBase("selftest-no-such-session", [{ timestamp: "2026-10-10T08:00:00Z" }], g2, born), B);
-      hp("HEAD 基点:reflog 读不懂 ⇒ null", pHeadBase("selftest-no-such-session", [{ timestamp: "2026-10-10T08:00:00Z" }], g2, () => "garbage"), null);
-      // 红队 a9af71da BP-1 附:reflog 那支取不到 ⇒ 退用当前批的 baseCommit(须是 HEAD 祖先),否则维持 null
-      const s0 = [{ timestamp: "2026-10-10T08:00:00Z" }];
-      hp("HEAD 基点 a9af71da:reflog 被截断、当前批基点是 HEAD 祖先 ⇒ 用批基点", pHeadBase("selftest-no-such-session", s0, g2, late, () => "abc1234"), "abc1234");
-      hp("HEAD 基点 a9af71da:reflog 读不懂、批基点在 ⇒ 用批基点", pHeadBase("selftest-no-such-session", s0, g2, () => "garbage", () => "abc1234"), "abc1234");
-      hp("HEAD 基点 a9af71da:批基点不是 HEAD 祖先 ⇒ null",
-        pHeadBase("selftest-no-such-session", s0, (a) => { if (a[0] === "merge-base") throw new Error("1"); return B + "\n"; }, late, () => "abc1234"), null);
-      hp("HEAD 基点 a9af71da:批基点不是 sha 形 ⇒ null(不进命令行)",
-        pHeadBase("selftest-no-such-session", s0, () => { throw new Error("不该调"); }, late, () => "--output=x"), null);
-      hp("HEAD 基点 a9af71da:reflog 取得到 ⇒ 不看批基点", pHeadBase("selftest-no-such-session", s0, g2, early, () => "abc1234"), B);
-      hp("HEAD 基点 a9af71da:无会话 id ⇒ 批基点也不用", pHeadBase(undefined, s0, g2, late, () => "abc1234"), null);
-      // 红队 a07e98e9 BP-5:退路批基点必须是**未结清**的批——已结清 ⇒ null(不拿已关批的基点把整批算到新会话头上)
-      hp("批基点 a07e98e9 BP-5:批状态已结清 ⇒ null", batchBaseOfGoal({ cleared: true, batch: "257", baseCommit: "abc1234" }), null);
+      // (批 313:P 的 HEAD 移动事实 readHeadFacts / 会话基点 pHeadBase / 批基点退路各条随 P 的事后重建删去。)
       // 批 258(codex 258-cond2-r1 发现 1):结清态补回本批最早武装时刻,遇到更早的 clear / 别批 arm 即停
       const jr = (o) => JSON.stringify(o);
       hp("结清态武装时刻:取同批最早 arm(跨重放与决定行)",
@@ -5534,181 +5075,59 @@ function selfTest() {
       hp("本轮批起点:本轮开始时无开着的批 ⇒ 本轮第一次 arm", turnBatchStartOf([jr({ action: "clear", batch: "257", at: T(7, 0) }), jr({ action: "arm", batch: "258", at: T(10, 0) })], ms(T(9, 59))), T(10, 0));
       hp("本轮批起点:取不到本轮开始时刻 ⇒ null", turnBatchStartOf(reopen, NaN), null);
       hp("结清态武装时刻:读不懂的行 ⇒ 停", clearedArmedAtOf(["garbage", jr({ action: "arm", batch: "258", at: "T1" }), jr({ action: "clear", batch: "258" })], "258"), "T1");
-      hp("批基点 a07e98e9 BP-5:批状态未结清 ⇒ 用 baseCommit", batchBaseOfGoal({ batch: "257", conditions: ["甲"], baseCommit: "abc1234" }), "abc1234");
-      hp("批基点 a07e98e9 BP-5:无批状态 ⇒ null", batchBaseOfGoal(null), null);
-      hp("批基点 a07e98e9 BP-5:台账最后一条 arm 之后有 clear ⇒ null",
-        batchBaseFromRows([JSON.stringify({ action: "arm", batch: "257", baseCommit: "66803b1" }), JSON.stringify({ action: "decision", batch: "257" }), JSON.stringify({ action: "clear", batch: "257" })]), null);
-      hp("批基点 a07e98e9 BP-5:台账 clear 之后又 arm ⇒ 用新批 baseCommit",
-        batchBaseFromRows([JSON.stringify({ action: "arm", batch: "257", baseCommit: "66803b1" }), JSON.stringify({ action: "clear", batch: "257" }), JSON.stringify({ action: "arm", batch: "258", baseCommit: "abc1234" })]), "abc1234");
-      hp("批基点 a07e98e9 BP-5:台账未结清 ⇒ 用 arm 的 baseCommit",
-        batchBaseFromRows([JSON.stringify({ action: "arm", batch: "257", baseCommit: "66803b1" }), "坏行"]), "66803b1");
-      hp("HEAD 基点 a07e98e9 BP-5:reflog 截断 + 批已结清 ⇒ null(端到端)",
-        pHeadBase("selftest-no-such-session", s0, g2, late, () => batchBaseOfGoal({ cleared: true, baseCommit: "abc1234" })), null);
-      hp("HEAD 基点:无会话 id ⇒ null", pHeadBase(undefined, [{ timestamp: "2026-10-10T08:00:00Z" }], g2, early), null);
-      hp("HEAD 基点:会话 id 带路径字符 ⇒ null(不拼进文件名)", pHeadBase("../x", [{ timestamp: "2026-10-10T08:00:00Z" }], g2, early), null);
-      // ── P 的收尾结算(settleP:hook 计账与基点推进;a2a9f58b BP-1 / BP-2 / BP-6)──
+      // ── 收尾钩子杂项(批 313 前这里先是 P 的收尾结算 settleP,已删)──
       {
-        const P_ = RULES.find((r) => r.id === "P")._p;
-        const S1 = "1".repeat(40), S2 = "2".repeat(40), S3 = "3".repeat(40), HD = "9".repeat(40);
-        // 批 297(D203):跨模型格认 codex-run 作业记录 ⇒ 「三通道齐」的用例要给 `jobs`(一条合格记录)与本轮时间戳(窗口起点)
-        const sc = ({ ledger = { carriers: 0 }, facts, cmd = "git add -A && git commit -m x", extra = [], jobs } = {}) => buildCtx(
-          [{ type: "assistant", ...(jobs ? { timestamp: "2026-11-07T08:00:00Z" } : {}), message: { content: [{ type: "tool_use", name: "Bash", input: { command: cmd } }, ...extra] } }],
-          { pLedger: ledger, ...(facts === undefined ? {} : { headFacts: () => facts }), ...(jobs ? { codexJobs: () => jobs } : {}) });
-        const J297 = { root: "/repo", upper: "2026-11-07T09:00:00Z", jobs: [{ id: "J297", state: "done", startedAt: "2026-11-07T08:00:05Z", endedAt: "2026-11-07T08:05:00Z",
-          resultAt: "2026-11-07T08:04:59Z", cwd: "/repo", top: "/repo", threadId: "t", exitCode: 0 }] };
-        const law3 = { root: "/repo", head: HD, commits: [S1, S2, S3].map((sha) => ({ sha, files: ["docs/laws/collab.md"] })) };
-        const s1 = settleP(P_, sc({ facts: law3 }), []);
-        hp("settleP BP-1:git add -A 带进 3 笔法典提交 ⇒ 账 +3(原命令语法计 0)、记下 sha", JSON.stringify(s1.ledger), JSON.stringify({ carriers: 3, shas: [S1, S2, S3], hunted: [] }));
-        hp("settleP BP-6:推进到读事实那一刻的 HEAD", `${s1.advance}:${s1.head}`, `true:${HD}`);
-        const s2 = settleP(P_, sc({ ledger: { carriers: 3, shas: [S1, S2, S3] }, facts: law3 }), [{ id: "P" }]);
-        hp("settleP 去重:同一批提交再出现(P 欠着、基点没动)⇒ 账不动", s2.ledger, null);
-        hp("settleP:P 有命中 ⇒ 不推进基点", s2.advance, false);
-        const s3 = settleP(P_, sc({ facts: null }), []);
-        hp("settleP BP-2:git 事实取不到、P 无命中 ⇒ 不推进基点", s3.advance, false);
-        hp("settleP BP-2:git 事实取不到 ⇒ 回退语法计数(git add -A 计 0 + 触发与否)", JSON.stringify(s3.ledger), "null");
-        hp("settleP:git 事实通道没接 ⇒ 不推进基点", settleP(P_, sc({}), []).advance, false);
-        const all3 = [{ type: "tool_use", name: "Bash", input: { command: "node ~/.claude/scripts/codex-run.mjs --task t.md" } },
-          { type: "tool_use", name: "Agent", input: { subagent_type: "grill:testing" } }, { type: "tool_use", name: "WebSearch", input: { query: "先例" } }];
-        const NOW297 = Date.parse("2026-11-07T08:30:00Z");
-        hp("settleP:三通道齐 ⇒ 清零(sha 照记;r2 记下结清时刻 settledAt)", JSON.stringify(settleP(P_, sc({ ledger: { carriers: 4 }, facts: law3, extra: all3, jobs: J297 }), [], NOW297).ledger),
-          JSON.stringify({ carriers: 0, shas: [S1, S2, S3], hunted: [], settledAt: "2026-11-07T08:30:00.000Z" }));
-        hp("297 r2 settleP:没结清 ⇒ settledAt 沿用旧值", settleP(P_, sc({ ledger: { carriers: 4, settledAt: "2026-11-07T07:00:00Z" }, facts: law3, extra: all3, jobs: { ...J297, jobs: [] } }), [], NOW297).ledger.settledAt,
-          "2026-11-07T07:00:00.000Z");
-        hp("297 r2 mergePLedger / pLedgerView:settledAt 按会话格往返", pLedgerView(mergePLedger(null, { carriers: 0, shas: [], hunted: [], settledAt: "2026-11-07T08:30:00.000Z" }, "aaaaaaaa-1", "t"), "aaaaaaaa-1").settledAt,
-          "2026-11-07T08:30:00.000Z");
-        // 批 297 反向钉:同样三条命令、没有合格作业记录 ⇒ 跨模型格不算齐 ⇒ 不清零(账照涨)
-        hp("297 settleP:codex-run 命令在、作业记录不在 ⇒ 不清零", JSON.stringify(settleP(P_, sc({ ledger: { carriers: 4 }, facts: law3, extra: all3, jobs: { root: "/repo", jobs: [] } }), []).ledger),
-          JSON.stringify({ carriers: 7, shas: [S1, S2, S3], hunted: [] }));
-        // 批 285(D149⑦):轻档批(承重改动全是测试文件)detect 免两条软通道 ⇒ 结算不累加(冻结,不清零);重档 / 缺独立视角照涨
+        // (批 313:P 的收尾结算 settleP、按会话分账、hunted 认账、修闸 tag 接缝与 D107 凭证池接缝各条随 P 的事后重建删去;
+        //   新判定的夹具在 RULE_P.cases,到场记录的认法与落账见本自测「313」各条。)
+        // 批 313:到场记录(RULE_P._p.arrivals 认法 + recordReviewArrivals 去重落账)。转录条目照本机转录的结构造,正文是造的。
         {
-          const TF = "scripts/lib/ledger-chain.test.mjs";
-          const tc = ({ files, diff, extra }) => buildCtx(
-            [{ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: `git add -A ${files[0]} && git commit -m x` } }, ...extra] } }],
-            { pLedger: { carriers: 4 }, headFacts: () => ({ root: "/repo", head: HD, commits: [{ sha: S1, files }] }),
-              diffTier: () => ({ root: "/repo", files: diff }) });
-          const grill = [{ type: "tool_use", name: "Agent", input: { subagent_type: "grill:edge-cases" } }];
-          const lightDiff = [{ path: TF, status: "M", readable: true }];
-          hp("D149⑦:轻档 + 独立视角在 ⇒ detect 放行,账冻结在 4(原 +1 到 5)",
-            JSON.stringify([RULES.find((r) => r.id === "P").detect(tc({ files: [TF], diff: lightDiff, extra: grill })).length,
-              settleP(P_, tc({ files: [TF], diff: lightDiff, extra: grill }), []).ledger.carriers]), "[0,4]");
-          hp("D149⑦ 反例:轻档但缺独立视角 ⇒ 照涨到 5",
-            settleP(P_, tc({ files: [TF], diff: lightDiff, extra: [] }), []).ledger.carriers, 5);
-          hp("D149⑦ 反例:重档(改法典)+ 独立视角 ⇒ 照涨到 5",
-            settleP(P_, tc({ files: ["docs/laws/collab.md"], diff: [{ path: "docs/laws/collab.md", status: "M", readable: true }], extra: grill }), []).ledger.carriers, 5);
-        }
-        // 批 284(交接单 20261028 第三条):三通道计数只数本会话的提交;账按会话分格
-        {
-          const T0 = Date.parse("2026-10-28T01:00:00Z"), iso = (t) => new Date(t).toISOString();
-          const mk = (cmd, commits) => buildCtx([{ type: "assistant", timestamp: iso(T0), message: { content: [{ type: "tool_use", name: "Bash", input: { command: cmd } }] } }],
-            { pLedger: { carriers: 0 }, headFacts: () => ({ root: "/repo", head: HD, commits }) });
-          const mine = { sha: S1, at: iso(T0 + 20e3), files: ["docs/laws/collab.md"] }, theirs = { sha: S2, at: iso(T0 - 3600e3), files: ["docs/laws/collab.md"] };
-          hp("P 284:别的会话的提交不计、不记 sha(某会话 实撞:本会话 1 笔被算成 5 笔)",
-            JSON.stringify(P_.tally(mk("git add docs/noun-diary.md && git commit -m x", [theirs, mine]))), JSON.stringify({ n: 1, shas: [S1] }));
-          // 误拦猎手 284 FB-1 / FB-2:合并类不再认领命令之前的全部提交
-          hp("P 284 FB-1/2:merge / pull / revert / cherry-pick 只认领时刻窗内的,不认领别人更早的",
-            ["git merge -q batch284", "git pull --ff-only", "git revert --no-edit HEAD", "git cherry-pick abc1234", "git merge --abort"].map((c) => P_.tally(mk(c, [theirs, mine])).n).join(), "1,1,1,1,1");
-          hp("P 284 codex 附 2:提交落在命令后 660 秒(长命令后接提交)仍认领", P_.tally(mk("pnpm test && git commit -am checked", [{ ...mine, at: iso(T0 + 660e3) }])).n, 1);
-          hp("P 284:本会话没有提交类命令 ⇒ 计 0", P_.tally(mk("git status --short", [theirs])).n, 0);
-          hp("P 284:提交缺时刻 ⇒ 照算(偏严)", P_.tally(mk("git commit -m x", [{ ...theirs, at: null }])).n, 1);
-          // 红队 284 BP-1:换写法提交原来认不出(计 0)
-          hp("P 284 BP-1:shell 包装 / 别名 / PowerShell & / eval / pnpm run commit 都认领",
-            ['bash -c "git commit -m x"', "git ci -m x", "& git commit -m x", 'eval "git commit -m x"', "pnpm run commit", "git commit-tree HEAD^{tree} -m x"].map((c) => P_.tally(mk(c, [mine])).n).join(), "1,1,1,1,1,1");
-          hp("P 284 BP-1:只读命令里带 commit 字样不认领", ["git log -S commit --oneline", "grep -n commit notes.md", "git show HEAD --stat"].map((c) => P_.tally(mk(c, [mine])).n).join(), "0,0,0");
-          const m1 = mergePLedger({ carriers: 7, shas: [S1], hunted: [], bySid: { "aaaaaaaa-1": { n: 4, at: "2026-10-28T00:00:00Z" } } },
-            { carriers: 1, shas: [S2], hunted: [] }, "bbbbbbbb-2", "2026-10-28T01:00:00Z");
-          hp("P 284 分账:别的会话那格保留、本会话写新值、shas 与盘上现账取并集",
-            JSON.stringify([m1.bySid["aaaaaaaa-1"].n, m1.bySid["bbbbbbbb-2"].n, m1.shas]), JSON.stringify([4, 1, [S1, S2]]));
-          hp("P 284 分账:读本会话那格", pLedgerView(m1, "aaaaaaaa-1").carriers, 4);
-          // 红队 4b92c89 BP-1:按批分格时换批号即从 0 起(跨批计账失效)⇒ 284b 退回按会话号;本例钉住「换批号不换格」
-          hp("P 284b:格键恒为会话号(换批号不清零)",
-            [pLedgerKey({ batch: "285" }, false, "aaaaaaaa-1"), pLedgerKey({ batch: "286" }, false, "aaaaaaaa-1"), pLedgerKey(null, false, "aaaaaaaa-1")].join(), "aaaaaaaa-1,aaaaaaaa-1,aaaaaaaa-1");
+          const FP = "a1b2c3d4e5f60718", FP2 = "0f0e0d0c0b0a0908", ENG = "scripts/lib/gate-rules.mjs";
+          const Pa = RULES.find((r) => r.id === "P")._p;
+          const use = (id, name, input, ts = "2026-11-28T08:00:00Z") => ({ type: "assistant", timestamp: ts, message: { content: [{ type: "tool_use", id, name, input }] } });
+          const ag = (id, type, prompt) => use(id, "Agent", { subagent_type: type, prompt, run_in_background: true });
+          const launched = (id, agentId) => ({ type: "user", timestamp: "2026-11-28T08:00:01Z", toolUseResult: { isAsync: true, status: "async_launched", agentId },
+            message: { content: [{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text: "Async agent launched successfully." }] }] } });
+          const note = (id, status = "completed", type = "user", ts = "2026-11-28T08:30:00Z") => ({ type, timestamp: ts,
+            message: { content: `<task-notification>\n<task-id>x</task-id>\n<tool-use-id>${id}</tool-use-id>\n<status>${status}</status>\n<result>回件</result>\n</task-notification>` } });
+          const fg = (id) => ({ type: "user", timestamp: "2026-11-28T08:10:00Z", toolUseResult: { status: "completed" }, message: { content: [{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text: "前台回件正文" }] }] } });
+          const cells = (es, o) => Pa.arrivals(es, o).map((x) => `${x.cell}:${x.fp}:${x.origin.tool}`).join(" ");
+          hp("313 记录:合格红队带 --fp、后台回件已到 ⇒ 记一行(时刻取回件那一刻)",
+            [cells([ag("t1", "_gate-bypass-hunter", `红队 ${ENG} --fp ${FP}`), launched("t1", "aid1"), note("t1")]), Pa.arrivals([ag("t1", "_gate-bypass-hunter", `红队 ${ENG} --fp ${FP}`), note("t1")])[0].at],
+            [`bypass:${FP}:t1`, Date.parse("2026-11-28T08:30:00Z")]);
+          hp("313 记录:回件没到(只有转后台回执 / 通知是 failed / 只在 assistant 正文里引用)⇒ 不记",
+            [cells([ag("t1", "_gate-bypass-hunter", `红队 ${ENG} --fp ${FP}`), launched("t1", "aid1")]), cells([ag("t1", "_gate-bypass-hunter", `红队 ${ENG} --fp ${FP}`), note("t1", "failed")]),
+              cells([ag("t1", "_gate-bypass-hunter", `红队 ${ENG} --fp ${FP}`), note("t1", "completed", "assistant")])], ["", "", ""]);
+          hp("313 记录:前台跑完(tool_result 带正文)⇒ 记", cells([ag("t2", "_gate-false-block-hunter", `回放 ${ENG} --base 81daf57 --fp ${FP}`), fg("t2")]), `falseblock:${FP}:t2`);
+          hp("313 记录:没带 --fp / 写了两个不同的 ⇒ 不记", [cells([ag("t1", "_gate-bypass-hunter", `红队 ${ENG}`), note("t1")]), cells([ag("t1", "_gate-bypass-hunter", `红队 ${ENG} --fp ${FP} --fp ${FP2}`), note("t1")])], ["", ""]);
+          hp("313 记录:不合格的调用(缺绑定 / 误拦猎手缺 --base / --base HEAD)⇒ 不记",
+            [cells([ag("t1", "_gate-bypass-hunter", `随便看看 --fp ${FP}`), note("t1")]), cells([ag("t2", "_gate-false-block-hunter", `回放 ${ENG} --fp ${FP}`), note("t2")]),
+              cells([ag("t3", "_gate-false-block-hunter", `回放 ${ENG} --base HEAD --fp ${FP}`), note("t3")])], ["", "", ""]);
+          hp("313 记录:误拦猎手 --base 解析不出 / base 那棵树的闸指纹就是现值 ⇒ 不记;解析得出且不同 ⇒ 记",
+            [cells([ag("t2", "_gate-false-block-hunter", `回放 ${ENG} --base 81daf57 --fp ${FP}`), note("t2")], { resolveRev: () => null }),
+              cells([ag("t2", "_gate-false-block-hunter", `回放 ${ENG} --base 81daf57 --fp ${FP}`), note("t2")], { resolveRev: () => "8".repeat(40), fpOfRev: () => FP }),
+              cells([ag("t2", "_gate-false-block-hunter", `回放 ${ENG} --base 81daf57 --fp ${FP}`), note("t2")], { resolveRev: () => "8".repeat(40), fpOfRev: () => FP2 })],
+            ["", "", `falseblock:${FP}:t2`]);
+          hp("313 记录:grill 替补带 --fp、回件已到 ⇒ 记成跨模型替补(不要求绑定);别的子代理 ⇒ 不记",
+            [cells([ag("t4", "grill:testing", `同模型替补,审本批 --fp ${FP}`), note("t4")]), cells([ag("t5", "general-purpose", `红队 ${ENG} --fp ${FP}`), note("t5")])], [`crossSub:${FP}:t4`, ""]);
           {
-            const bg = buildCtx([{ type: "assistant", timestamp: iso(T0), message: { content: [{ type: "tool_use", name: "Bash", input: { command: "pnpm test:all && git commit -am x", run_in_background: true } }] } }],
-              { pLedger: { carriers: 0 }, headFacts: () => ({ root: "/repo", head: HD, commits: [{ ...mine, at: iso(T0 + 1200e3) }] }) });
-            hp("P 284b(误拦猎手终版 FB-1):后台命令窗口退回 900 秒,+1200 秒的提交不认领(接受的漏放)", P_.tally(bg).n, 0);
+            const es = [ag("t1", "_gate-bypass-hunter", `红队 ${ENG}`), launched("t1", "aid1"), note("t1"),
+              use("s1", "SendMessage", { to: "aid1", message: `改过了,复核改动处 --fp ${FP2}` }, "2026-11-28T09:00:00Z"), note("s1", "completed", "user", "2026-11-28T09:20:00Z"),
+              use("s2", "SendMessage", { to: "nobody", message: `--fp ${FP2}` }), note("s2")];
+            hp("313 记录:续派(SendMessage)补上 --fp ⇒ 按续派那次记,类型与绑定取原派单;对不回原派单的续派 ⇒ 不记", cells(es), `bypass:${FP2}:s1`);
+            hp("313 记录:续派对回的是派单里给的 name 也认", cells([use("t1", "Agent", { subagent_type: "_gate-bypass-hunter", name: "red", prompt: `红队 ${ENG}` }), note("t1"),
+              use("s1", "SendMessage", { to: "red", message: `--fp ${FP}` }), note("s1")]), `bypass:${FP}:s1`);
           }
-          hp("P 284 codex 附 1:去重 shas 按会话分(别的会话记过的 sha 不挡本会话)",
-            JSON.stringify([pLedgerView(m1, "bbbbbbbb-2").shas, pLedgerView(m1, "aaaaaaaa-1").shas]), JSON.stringify([[S2], []]));
-          hp("P 284 分账:旧账没有 bySid ⇒ 从 0 起", pLedgerView({ carriers: 7, shas: [S1] }, "aaaaaaaa-1").carriers, 0);
-          hp("P 284 分账:会话号不合法 ⇒ 记在 _ 格", Object.keys(mergePLedger(null, { carriers: 2, shas: [], hunted: [] }, "../x", "t").bySid).join(), "_");
-        }
-        // 红队 a9af71da BP-1:基点后 61 笔(readHeadFacts 走聚合)⇒ 事实不再 null;合回带进闸改动
-        //   ① 三通道齐(闸引擎面的独立视角 = 绑定红队)且 P 无命中 ⇒ advance=true(原 facts=null ⇒ 永不推进,G2)
-        //   ② 无红队 ⇒ P 命中、不推进
-        const PR = RULES.find((r) => r.id === "P");
-        const M61 = Array.from({ length: 61 }, (_, i) => `${i === 0 ? HD : String((i % 8) + 1).repeat(40)}\x1f1760000300\x1f\x1fx\n`).join("");
-        const g61 = (a) => {
-          if (a[0] === "rev-parse" && a[1] === "--show-toplevel") return "/repo\n";
-          if (a[0] === "rev-parse" && a[1] === "HEAD") return HD + "\n";
-          if (a[0] === "rev-parse" && a[1] === "--verify") return "a".repeat(40) + "\n";
-          if (a[0] === "merge-base") return "";
-          if (a[0] === "rev-list") return a.includes("--count") ? "61\n" : M61;
-          if (a[2] === "diff") return "M\0scripts/lib/gate-rules.mjs\0M\0docs/laws/collab.md\0";
-          if (a[0] === "log") return "1759999000\n";
-          return "";
-        };
-        const f61 = readHeadFacts("aaaaaaa", g61, P_.ENGINE_PATHSPECS);
-        hp("settleP a9af71da BP-1:基点后 61 笔 ⇒ readHeadFacts 不再 null(一笔聚合项)", f61 && `${f61.commits.length}:${f61.commits[0].aggregated}:${f61.commits[0].count}`, "1:true:61");
-        const merge = "git merge --no-ff worktree-agent-x -m m";
-        const hunter = { type: "tool_use", name: "Agent", input: { subagent_type: "_gate-bypass-hunter", prompt: "红队合回的 scripts/lib/gate-rules.mjs 改动" } };
-        // 批 266:闸引擎面要红队与误拦猎手两者都在
-        const fbHunter = { type: "tool_use", name: "Agent", input: { subagent_type: "_gate-false-block-hunter", prompt: "回放合回的 scripts/lib/gate-rules.mjs 改动 --base 1234567" } };
-        const ok3 = [all3[0], hunter, fbHunter, all3[2]];
-        const c1 = sc({ ledger: { carriers: 0 }, facts: f61, cmd: merge, extra: ok3, jobs: J297 });
-        const h1 = PR.detect(c1);
-        const st1 = settleP(P_, c1, h1.length ? [{ id: "P" }] : []);
-        hp("settleP a9af71da BP-1:聚合项 + 三通道齐 ⇒ P 无命中、advance=true、推进到 HEAD、账清零",
-          `${h1.length}:${st1.advance}:${st1.head === HD}:${st1.ledger && st1.ledger.carriers}`, "0:true:true:0");
-        const c2 = sc({ ledger: { carriers: 0 }, facts: f61, cmd: merge, extra: [all3[0], all3[1], all3[2]], jobs: J297 });
-        const h2 = PR.detect(c2);
-        const st2 = settleP(P_, c2, h2.length ? [{ id: "P" }] : []);
-        hp("settleP a9af71da BP-1:聚合项带闸改动、无红队(只有 grill)⇒ P 命中(欠独立视角)、不推进、账按 count 计 61",
-          `${h2.map((h) => /独立视角/.test(h.ch) ? "hunter" : "other").join(",")}:${st2.advance}:${st2.ledger && st2.ledger.carriers}`, "hunter:false:61");
-        // 批 278(D173③ / 误拦猎手 某会话 FB-1):两猎手覆盖到的改闸提交按 sha 记进共用账,别的会话按 sha 认
-        {
-          const S4 = "4".repeat(40), T = Date.parse("2026-10-26T02:00:00Z"), iso = (t) => new Date(t).toISOString();
-          const engF = (at) => ({ root: "/repo", head: S4, commits: [{ sha: S4, at: iso(at), files: ["scripts/lib/gate-rules.mjs"] }] });
-          const hc = (facts, ledger, rows) => buildCtx(rows.map(([t, c]) => ({ type: "assistant", timestamp: iso(t), message: { content: c } })),
-            { pLedger: ledger, headFacts: () => facts });
-          const bash = (command) => ({ type: "tool_use", name: "Bash", input: { command } });
-          const cA = hc(engF(T - 3600e3), { carriers: 0 }, [[T, [hunter, fbHunter]]]);
-          hp("278 D173③:两猎手晚于改闸提交 ⇒ 结清时记进 hunted", JSON.stringify(settleP(P_, cA, []).ledger.hunted), JSON.stringify([S4]));
-          const cB = hc(engF(T + 60e3), { carriers: 0 }, [[T, [hunter, fbHunter]]]);
-          hp("278 D173③:改闸提交晚于两猎手、也不是本会话提交的 ⇒ 不记(别的会话在猎手之后落的提交)", JSON.stringify(P_.huntedShas(cB)), "[]");
-          const cC = hc(engF(T + 60e3), { carriers: 0 }, [[T, [hunter, fbHunter]], [T + 50e3, [bash("git add -A && git commit -m fix")]]]);
-          // 红队 278 BP-1:「本会话提交命令后 300 秒内」那支已撤——猎手之后提交的改闸改动,猎手没见过,不记(代价:修闸提交不记,残余 D173③)
-          hp("278 BP-1:红队 → 再提交猎手没见过的改闸改动(本会话提交)⇒ 不记", JSON.stringify(P_.huntedShas(cC)), "[]");
-          // 红队 278 BP-2:上一批的陈旧猎手(无切点 ⇒ 整窗入池)+ 本批新提交 ⇒ 不记
-          const cE = hc(engF(T), { carriers: 0 }, [[T - 36000e3, [hunter, fbHunter]], [T, [bash("git commit -m x")]]]);
-          hp("278 BP-2:陈旧猎手在窗口里、改闸提交晚于它 ⇒ 不记", JSON.stringify(P_.huntedShas(cE)), "[]");
-          const cD = hc(engF(T - 3600e3), { carriers: 0 }, [[T, [hunter]]]);
-          hp("278 D173③:只有红队、缺误拦猎手 ⇒ 不记", JSON.stringify(P_.huntedShas(cD)), "[]");
-          const read = (hunted) => PR.detect(hc(engF(T - 86400e3), { carriers: 0, hunted }, [[T, [bash("git add -A && git commit -m x")]]]))
-            .map((h) => /独立视角/.test(h.ch) ? "hunter" : "other").join(",");
-          hp("278 D173③:账上 hunted 有该 sha ⇒ 别的会话不再要猎手", read([S4]), "");
-          hp("278 D173③:账上 hunted 是别的 sha ⇒ 照要猎手", read(["5".repeat(40)]), "hunter");
-          // 批 279:试过的「修闸提交也记」支已撤(红队 279 BP-1~4,停止出口①);钉住退回形——有切点 + 本会话提交 + 文件点名的修闸提交仍不记
-          const engA = (at, file = "scripts/lib/gate-rules.mjs") => ({ ...engF(at), engineAnchorAt: iso(T - 7200e3), commits: [{ sha: S4, at: iso(at), files: [file] }] });
-          const fixRows = [[T, [hunter, fbHunter]], [T + 50e3, [bash("git add -A && git commit -m fix")]]];
-          hp("279 退回:猎手之后的修闸提交(即使有切点、本会话提交、文件点名)⇒ 不记", JSON.stringify(P_.huntedShas(hc(engA(T + 60e3), { carriers: 0 }, fixRows))), "[]");
-          // 红队 279 BP-1:陈旧猎手在窗口里 + 更早的 engineAnchorAt + 本批新提交 ⇒ 不记
-          const E_ = ([t, c]) => ({ type: "assistant", timestamp: iso(t), message: { content: c } });
-          const cW = buildCtx([[T, [bash("git commit -am x")]]].map(E_), { pLedger: { carriers: 0 }, headFacts: () => ({ ...engF(T + 1e3), engineAnchorAt: iso(T - 40000e3) }), priorEntries: [[T - 36000e3, [hunter, fbHunter]]].map(E_) });
-          hp("279 红队 BP-1:陈旧猎手 + 本批新提交 ⇒ 不记", JSON.stringify(P_.huntedShas(cW)), "[]");
-        }
-        // 批 285 D107 出路②:接缝面钉 P 凭证池主路径——手写带 timestamp 的转录条目 + batchGoal.armedAt 直接走 buildCtx
-        //   (此前主路径只有规则用例面的证人,hook 真路径 buildCtx 吃 timestamp / batchGoal 那段零证人)。
-        //   不接 headFacts ⇒ 走「取不到 git 事实」的主路径:切点 = max(武装时刻, 窗口最后一次提交)。三态只差猎手时间戳。
-        {
-          const E_ = (ts, c) => ({ type: "assistant", ...(ts ? { timestamp: ts } : {}), message: { content: c } });
-          const commitAct = { type: "tool_use", name: "Bash", input: { command: "git add -A scripts/lib/gate-rules.mjs && git commit -m x" } };
-          const armed = { armedAt: "2026-09-09T10:00:00Z", conditions: ["甲"] };
-          const seam = (hAt, fAt) => PR.detect(buildCtx([E_("2026-09-09T12:00:00Z", [commitAct])],
-            { pLedger: { carriers: 0 }, batchGoal: armed, priorEntries: [E_(hAt, [hunter]), E_(fAt, [fbHunter])] }))
-            .some((h) => /独立视角/.test(h.ch));
-          hp("285 D107 接缝:两猎手早于 armedAt ⇒ 不在凭证池、仍欠独立视角", seam("2026-09-09T09:00:00Z", "2026-09-09T09:01:00Z"), true);
-          hp("285 D107 接缝:两猎手晚于 armedAt ⇒ 在凭证池、不欠", seam("2026-09-09T11:00:00Z", "2026-09-09T11:01:00Z"), false);
-          hp("285 D107 接缝:猎手无时间戳 ⇒ 回退路径(窗口无提交 ⇒ 整窗入池)、不欠", seam(null, null), false);
+          const tmpL = path.join(os.tmpdir(), `review-ledger-selftest-${process.pid}`, ".claude", ".review-ledger.jsonl");
+          try {
+            const es = [ag("t1", "_gate-bypass-hunter", `红队 ${ENG} --fp ${FP}`), note("t1"), ag("t2", "_gate-false-block-hunter", `回放 ${ENG} --base 81daf57 --fp ${FP}`), note("t2")];
+            const o = { info: { top: "/repo", main: "/repo" }, ledger: tmpL, resolveRev: () => "8".repeat(40), fpOfRev: () => FP2 };
+            const r1 = recordReviewArrivals(es, "sess-1", o), r2 = recordReviewArrivals(es, "sess-1", o), r3 = recordReviewArrivals([...es, ag("t3", "grill:edge-cases", `--fp ${FP}`), note("t3")], "sess-1", o);
+            const rows = readLedger(tmpL).rows;
+            hp("313 落账:两行写进;同一会话重扫(钩子一回合跑多次 / 换版本重扫)不重复;新到的一条照记",
+              [r1.added, r2.added, r3.added, rows.map((r) => `${r.cell}:${r.origin.tool}:${r.origin.sid}`).join(" ")], [2, 0, 1, "bypass:t1:sess-1 falseblock:t2:sess-1 crossSub:t3:sess-1"]);
+            hp("313 落账:没有候选 ⇒ 不起 git、不读台账(info 都不要)", recordReviewArrivals([ag("t9", "_gate-bypass-hunter", `红队 ${ENG}`), note("t9")], "s", { ledger: tmpL }).added, 0);
+            hp("313 落账:台账写不了 ⇒ 带 error,不抛", typeof recordReviewArrivals(es, "s", { ...o, ledger: path.dirname(tmpL) }).error, "string");
+          } finally { try { fs.rmSync(path.dirname(path.dirname(tmpL)), { recursive: true, force: true }); } catch { /* 无 */ } }
         }
         // 批 281:外来批判定(isForeignBatch)
         {
@@ -6034,24 +5453,7 @@ function selfTest() {
         } else hp("305 DP 别仓证人:临时仓起不来 ⇒ 跳过", true, true);
         for (const d of [home, other]) { try { if (d) fs.rmSync(d, { recursive: true, force: true }); } catch { /* 临时目录清不掉不影响判定 */ } }
       }
-      // 批 266:原样装入的闸引擎(安装清单核对)。假 git:按 `<sha>:<path>` 返回树里的内容
-      {
-        const ENG = "export const x = 1;\r\n", isEng = (p) => _Pp.ENGINE_REL.test(p);
-        const tree = (over = {}) => ({ "c1:scripts/lib/gate-rules.mjs": ENG, "c1:scripts/hook-stop-closure.mjs": "h\n",
-          [`c1:${CUSTODIET_MANIFEST}`]: JSON.stringify({ sourceClean: true, files: { "scripts/lib/gate-rules.mjs": contentDigest(ENG), "scripts/hook-stop-closure.mjs": contentDigest("h\n") } }), ...over });
-        const fg = (t) => (args) => { if (args[0] !== "show" || !(args[1] in t)) throw new Error("no such object"); return t[args[1]]; };
-        const c = (files) => ({ sha: "c1", files });
-        const two = [{ path: "scripts/lib/gate-rules.mjs", oldPath: null, status: "A" }, { path: "scripts/hook-stop-closure.mjs", oldPath: null, status: "A" }];
-        hp("266 原样装入:两件引擎都与清单一致(CRLF 归一后)⇒ vendored", vendoredEngineCommit(fg(tree()), c(two), isEng), true);
-        hp("266 一件内容与清单不同 ⇒ 不算", vendoredEngineCommit(fg(tree({ "c1:scripts/lib/gate-rules.mjs": "export const x = 2;\n" })), c(two), isEng), false);
-        hp("266 清单缺这条路径 ⇒ 不算", vendoredEngineCommit(fg(tree({ [`c1:${CUSTODIET_MANIFEST}`]: JSON.stringify({ sourceClean: true, files: { "scripts/lib/gate-rules.mjs": contentDigest(ENG) } }) })), c(two), isEng), false);
-        hp("266 红队 BP-1:清单标源树不干净 / 没标 ⇒ 不算", [false, undefined].map((v) => vendoredEngineCommit(fg(tree({ [`c1:${CUSTODIET_MANIFEST}`]: JSON.stringify({ sourceClean: v, files: { "scripts/lib/gate-rules.mjs": contentDigest(ENG), "scripts/hook-stop-closure.mjs": contentDigest("h\n") } }) })), c(two), isEng)).join(","), "false,false");
-        hp("266 提交树里没有清单 ⇒ 不算", vendoredEngineCommit(fg({ "c1:scripts/lib/gate-rules.mjs": ENG }), c([two[0]]), isEng), false);
-        hp("266 删除 / 改名 ⇒ 不算", [vendoredEngineCommit(fg(tree()), c([{ ...two[0], status: "D" }]), isEng),
-          vendoredEngineCommit(fg(tree()), c([{ ...two[0], oldPath: "scripts/lib/gate-old.mjs", status: "R100" }]), isEng)].join(","), "false,false");
-        hp("266 聚合项 / 提交里没有引擎文件 ⇒ 不算", [vendoredEngineCommit(fg(tree()), { ...c(two), aggregated: true }, isEng),
-          vendoredEngineCommit(fg(tree()), c([{ path: "docs/x.md", oldPath: null, status: "M" }]), isEng)].join(","), "false,false");
-      }
+      // (批 266 原样装入的逐提交核对随 readHeadFacts 删去;整树口径的核对在 lib/gate-review.selftest.mjs「原样装入」两条。)
       // 批 260(红队 a700dedc (b)-10):第四处口径——回退面 ENGINE_PATH_RE 须覆盖 ENGINE_REL 认的一切
       //   (回退面本来就允许前缀目录,`clipboard/oss/public-repo/scripts/lib/…` 也认——偏严,不要求相等)
       hp("ENGINE_PATH_RE 覆盖 ENGINE_REL", samples.filter((p) => _Pp.ENGINE_REL.test(p) && !_Pp.ENGINE_PATH_RE.test(p)).join(","), "");
@@ -6603,7 +6005,7 @@ if (argv[0] === "--audit") {
   //     窗口经 run() 内同一条 _priorWindow 路取);
   //   · turn = lastTurn(entries)(生产同款,含边界②′);
   //   · batchGoal = 该轮时点的批状态,从只追加台账 .batch-goal.jsonl 折算注入。
-  //   已知保真度上限:bgTasks(官方载荷)与 pLedger(状态文件被覆盖)离线拿不到,
+  //   已知保真度上限:bgTasks(官方载荷)与 P 的判定事实(工作树指纹 / 到场记录,批 313)离线拿不到,
   //   A 退回正则配对、P 退回窗口计账——重放结论对这两项只作方向参考。
   const bgJournal = (() => {
     try {

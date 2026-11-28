@@ -6,6 +6,8 @@
 .claude/.gate-alerts.jsonl
 .claude/.gate-fp-ledger.jsonl
 .claude/.p-ledger.json
+# 批 313:规则 P 的审查到场记录与关账基线(主检出,各工作树共用一本)
+.claude/.review-ledger.jsonl
 .claude/.hook-payload-keys.log
 .claude/.p-head/
 .claude/.gate-replay/

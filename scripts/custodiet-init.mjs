@@ -61,13 +61,16 @@ const FILES = [
   "scripts/lib/gate-carriers.mjs",
   "scripts/lib/gate-cmd.mjs",
   "scripts/lib/gate-slice.mjs",
-  // gate-rules.mjs 顶部 import 它(P 项按 diff 分档的唯一实现);不随包装 ⇒ 新仓一装闸就崩。
+  // 原是 gate-rules.mjs 顶部 import 它(P 项按 diff 分档的唯一实现);批 313 起分档随 P 的宽限删去,只剩它自己的自测(package.json gate:self-test)。
   "scripts/lib/gate-difftier.mjs",
   // 同理:gate-rules.mjs 顶部 import 它(I / J / G / L 的写入效果分析)。解析依赖 tree-sitter 由 gate-deps 清单另装;
   //   没装时它报「解析器缺席」,规则退回旧判法,不崩。
   "scripts/lib/write-effects.mjs",
-  // 0.9.6:gate-rules.mjs / hook-stop-closure.mjs 顶部 import 它(P 的「修闸 tag」判据)。本包不带记账钩子 ⇒ 账不存在 ⇒ 按「碰过」算,P 行为同前。
+  // 0.9.6:hook-stop-closure.mjs 顶部 import 它(原是 P 的「修闸 tag」判据;批 313 起 P 不读它的账,只剩它自己的自测经收尾钩子跑)。
   "scripts/lib/gate-touch.mjs",
+  // 批 313:gate-rules / 收尾钩子 / 开批脚本静态 import 它(规则 P 的闸引擎指纹与到场记录);codex-run 在被审那棵树里跑它的 --gate-fp。
+  "scripts/lib/gate-review.mjs",
+  "scripts/lib/gate-review.selftest.mjs",
   // 批 305:收尾钩子与开工钩子都静态 import 它(「只提示」延后到下一条用户消息送达:寄存 / 取走 / 过期记账的唯一实现)。
   //   只接了收尾钩子的仓(安装器缺省)里它不起作用:没有读端在场标记 ⇒ 提示照旧走当轮通道。
   "scripts/lib/gate-hint-relay.mjs",
@@ -142,7 +145,7 @@ const FILES = [
   // ── 示例规矩文件(不受 --overwrite 影响,已有不同版本时落旁件)──
   //   规则的 `law:` 指针落在这七件上(自测钉着:每条规则的 law 目标文件都在本清单里)。
   "AGENTS.md",                                                // 示例仓规矩:K / K0 / AD / W / DP
-  "docs/gate/AGENTS.md",                                      // 闸规矩:P / PF
+  "docs/gate/AGENTS.md",                                      // 闸规矩:P
   // 归档目录里仍被 `law:` 指针引用的三件(其余归档件不装)
   "docs/archive/laws-2026-11/collab.md",
   "docs/archive/laws-2026-11/reporting.md",
