@@ -273,7 +273,7 @@ node custodiet/scripts/custodiet-init.mjs --target <你的仓根> --mode copy
 1. 在目标仓根目录装写入效果分析的解析依赖:`npm --prefix scripts/gate-deps install`(`@babel/parser`、`tree-sitter`、`tree-sitter-bash`,装进 `scripts/gate-deps/node_modules`,不碰你仓的 `package.json`)。这一步要 node `^22.18.0` 或 `>=24.11.0`(锁定的 `@babel/parser` 8 的要求);node 低于这个版本就跳过这一步。不装也能跑:I / J / G / L 判「这条 Bash 命令写了哪些文件」时退回较粗的旧判法。
 2. 在目标仓里自检:`node --no-warnings scripts/hook-stop-closure.mjs --self-test`。有几条用例读目标仓的真实 git 历史(I、G 各 1 条，「接缝」组里至多 3 条):闸件还没提交时红 4 到 5 条(空仓 5 条),装闸提交之后剩 3 条，要等之后有一次**新增了文件**的提交才全绿——判据取的是「最近一次新增过文件的提交」，只改不增的提交不算。没做第 1 步(解析依赖没装)时，「写入三态」组另有 2 条红。
    目标仓原本就有自己的 `AGENTS.md`(或 `docs/gate/AGENTS.md`)、安装时又没带 `--observe` 的话，示例规矩只落在旁件里，落在这份文件上的法条指针(`AGENTS.md` 上是 K、K0、AD、W、DP 五条,`docs/gate/AGENTS.md` 上是 P、PF 两条)在自检里标成 `SIDE` 并计失败：自检退出码一直非零，提交多少次都不转绿。出路二选一：把旁件里那几处标题 / 列点句并进自己的那份文件(是哪几处，自检的 `SIDE` 行和安装器末尾的提示都会列出来);或者带 `--observe` 重跑一次安装器，观察档下 `SIDE` 不计失败(观察档下闸只记账、不阻断，见上面 `--observe` 那一条)。
-3. 提交。安装器写了 `.claude/custodiet-manifest.json`(闸引擎件的内容摘要),装闸提交里的引擎件和它一致、且安装源树没有未提交改动时,P 认作原样装入，不要求红队；清单被 `.gitignore` 挡住时安装器会提示先 `git add -f` 它。之后你自己改闸引擎文件，P 要红队 `_gate-bypass-hunter` 与误拦猎手 `_gate-false-block-hunter` 两者都跑过——新写入的 agent 在新会话里才保证调得起来。
+3. 提交。安装器写了 `.claude/custodiet-manifest.json`,里面记着装入前那一刻与装入后那一刻工作树的闸引擎指纹。提交后关账时,HEAD 的闸指纹等于清单记的装入后指纹、装入前指纹是闸认可过的状态(或这个仓还没有任何认可记录)、且安装源树没有未提交改动,P 就认作原样装入，不要求三方审；装完又改过、删过装进来的文件,或装之前树上已有没审过的闸改动,照常要审。清单被 `.gitignore` 挡住时安装器会提示先 `git add -f` 它。之后你自己改闸引擎文件，P 要红队 `_gate-bypass-hunter` 与误拦猎手 `_gate-false-block-hunter` 两者都跑过——新写入的 agent 在新会话里才保证调得起来。
 
 限制:
 

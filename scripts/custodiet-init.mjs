@@ -45,6 +45,7 @@ import os from "node:os";
 // 「闸引擎文件」的口径只有一份:规则 P 的 ENGINE_REL。这里 import 进来用,不另抄正则——
 //   抄的那份曾比 P 少认 12 个文件:装闸提交里这 12 个不在安装清单里 ⇒ P 认不出「原样装入」,装闸提交被要求过红队。
 import { RULES } from "./lib/gate-rules.mjs";
+import { gateFingerprint, fpError, readInstallRecord } from "./lib/gate-review.mjs";   // 批 314:装入前 / 装入后的闸指纹(工作树取法 = 原样提交后的 HEAD 取法)
 
 const ENGINE = RULES.find((r) => r.id === "P")?._p?.ENGINE_REL;
 const SRC =path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -416,6 +417,11 @@ function place(rel, buf, srcLabel) {
       note: "目标与旁件都已存在且都与源不同,一个字节都没写" });
   }
 }
+// 批 314:装入前那一刻工作树的闸指纹(先于任何写入;头一回装、之前没有任何闸文件也照实记那个值)。取不到 ⇒ 清单不写两个指纹并出声
+//   (结果是这次升级照常要三方审,偏严),安装照常进行。
+let gateBefore = null, gateFpWhy = null;
+try { gateBefore = gateFingerprint({ dir: T }); } catch (e) { gateBefore = null; gateFpWhy = String((e && e.message) || e).slice(0, 160); }
+if (!gateBefore && !gateFpWhy) gateFpWhy = fpError() || "原因没记下";
 for (const rel of FILES) {
   const s = path.join(SRC, rel);
   if (!fs.existsSync(s)) die(3, `源文件缺失:${rel}(custodiet 仓不完整)`);
@@ -511,6 +517,7 @@ if (observe) {
 }
 
 // ── 安装清单(批 266):闸引擎文件的发布件内容摘要 ──────────────────────
+//   批 314 起闸只认清单里装入时记的两个指纹(gateFpBefore / gateFpAfter);下面的逐文件摘要照写,关账不再读它。
 //   P 的 D11 要求「提交里改了闸引擎 ⇒ 红队」;装闸 / 升级那次提交全是原样拷入的发布件,审它没有意义
 //   (用户 10-19:「红队要么设置成可选,要么就把红队体系完善了」)。闸在 git 事实里核「提交树里的引擎文件 = 清单摘要」⇒ 不要红队。
 //   摘要 = CRLF 归一为 LF 后的 sha256,与 hook-stop-closure.mjs 的 contentDigest 同一口径。清单每次安装整份重写,随装闸提交一起提交。
@@ -531,9 +538,25 @@ const manifest = { path: ".claude/custodiet-manifest.json" };
     const hd = spawnSync("git", ["-C", SRC, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true, timeout: 20000 });
     if (st.status === 0 && hd.status === 0) { sourceClean = st.stdout.trim() === ""; sourceCommit = hd.stdout.trim(); }
   } catch { /* 取不到 ⇒ null */ }
-  const body = JSON.stringify({ name: "custodiet", version, sourceCommit, sourceClean, note: "安装器生成;闸据此认「原样装入的闸引擎」,勿手改", files: entries }, null, 2) + "\n";
   const p = path.join(T, manifest.path);
   const cur = fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
+  // 批 314:「原样装入」只认这两个指纹(规则 P 的 installAccepted:装入后指纹 == 现值、装入前指纹已认可)。装入后 = 该写的闸文件都写完之后现算,
+  //   覆盖整棵树的闸文件 ⇒ 安装方自己的同名件、升级时保留的本地改动 / 旁件都自然算在里面。清单本身不是闸文件,不影响指纹。
+  //   这一次什么闸文件都没变(装入前 == 装入后)且已有清单记的装入后指纹就是它 ⇒ 沿用已有清单的装入前指纹(空跑一遍安装器不改写装入时的记录)。
+  let gateFields = {};
+  if (gateBefore) {
+    let after = null;
+    try { after = gateFingerprint({ dir: T }); } catch (e) { gateFpWhy = String((e && e.message) || e).slice(0, 160); }
+    if (!after && !gateFpWhy) gateFpWhy = fpError() || "原因没记下";
+    if (after) {
+      let before = gateBefore.fp;
+      const prev = cur === null ? null : readInstallRecord(() => cur);
+      if (before === after.fp && prev && !prev.error && prev.after === after.fp && prev.before) before = prev.before;
+      gateFields = { gateFpBefore: before, gateFpAfter: after.fp };
+    }
+  }
+  manifest.gateFp = gateFields.gateFpAfter ? { before: gateFields.gateFpBefore, after: gateFields.gateFpAfter } : { error: gateFpWhy };
+  const body = JSON.stringify({ name: "custodiet", version, sourceCommit, sourceClean, ...gateFields, note: "安装器生成;闸据此认「原样装入的闸引擎」(装入前 / 装入后指纹),勿手改", files: entries }, null, 2) + "\n";
   if (cur === body) manifest.status = "unchanged";
   else { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body); changed++; manifest.status = cur === null ? "created" : "replaced"; }
   manifest.engineFiles = Object.keys(entries).length;
@@ -599,6 +622,7 @@ for (const s of lawSidecars) {
     `              ②用观察档:带 --observe 重跑一次安装器(观察档下 SIDE 不计失败;注意观察档下闸只记账、不阻断)。\n`);
 }
 const allOk = phrasebook.status === "generated";
+if (manifest.gateFp && manifest.gateFp.error) process.stderr.write(`⚠ 没取到闸指纹(${manifest.gateFp.error}):安装清单这次不带装入前 / 装入后指纹,这次升级关账时照常要三方审(红队猎手、误拦猎手、跨模型)。\n`);
 if (manifest.ignored) process.stderr.write(`⚠ ${manifest.path} 被目标仓的 .gitignore 挡住:装闸提交前先 \`git add -f ${manifest.path}\`,否则闸认不出这次是原样装入\n`);
 if (!allOk) process.stderr.write(`⚠ 《闸用语》手册没生成(${phrasebook.error || "未知原因"}),CLAUDE.md 未挂引用;闸件已装,手册要另跑 node --no-warnings scripts/gate-phrasebook.mjs\n`);
 process.stdout.write(JSON.stringify({
@@ -687,6 +711,41 @@ function selfTest() {
     t("普通安装(空仓):安装清单逐条就是这些路径", Object.keys(JSON.parse(read(a, ".claude/custodiet-manifest.json") || "{}").files || {}).sort(), [...engineInList].sort());
     t("普通安装:没要覆盖 ⇒ overwrite.requested=false、replaced 空", r1.j?.overwrite, { requested: false, replaced: [] });
     t("普通安装:装进去的内容与源逐字节相同(抽两件)", [read(a, ENG) === src(ENG), read(a, "docs/gate/AGENTS.md") === src("docs/gate/AGENTS.md")], [true, true]);
+    // ── 批 314:清单记装入前 / 装入后的闸指纹(规则 P 的原样装入只认它们)──
+    {
+      // 提交用的 git 不加 -c core.autocrlf:要与安装器取指纹时同一份配置(本机 / 仓的真实配置),「装入后 == 提交后 HEAD」才有意义
+      const gitPlain = (cwd, ...a) => spawnSync("git", ["-C", cwd, "-c", "user.name=selftest", "-c", "user.email=selftest@example.invalid", "-c", "commit.gpgsign=false", ...a],
+        { encoding: "utf8", windowsHide: true, timeout: 60000, env });
+      const commitPlain = (d, msg) => { gitPlain(d, "add", "-A"); gitPlain(d, "add", "-f", ".claude/custodiet-manifest.json"); return gitPlain(d, "commit", "-q", "-m", msg).status; };
+      const headFp = (d) => gateFingerprint({ dir: d, rev: "HEAD" })?.fp ?? null;
+      const recOf = (d) => readInstallRecord((rel) => read(d, rel));
+      // 安装方自己的同名闸件在场(不在拷贝清单里)
+      const own = mk("fp-own", { "scripts/lib/gate-own.mjs": "// 安装方自己的\n", "a.txt": "a\n" });
+      commitPlain(own, "own");
+      const ownBefore = headFp(own);
+      const ro = run(own);
+      const rec = recOf(own);
+      commitPlain(own, "install");
+      t("314 安装:清单带装入前 / 装入后两个指纹;装入前 = 装之前那棵树的;装入后 == 紧接着提交后的 HEAD 指纹(安装方自己的同名闸件在场)",
+        [ro.code, /^[0-9a-f]{16}$/.test(rec?.before || ""), rec?.before === ownBefore, rec?.after === headFp(own), ro.j?.manifest?.gateFp?.after === rec?.after], [0, true, true, true, true]);
+      // 索引里是 CRLF 的闸件 + autocrlf=true(审查回件 A 那种配置)
+      const cr = mk("fp-crlf", { "scripts/lib/gate-own.mjs": "// crlf\r\nexport const x = 1;\r\n" });
+      gitPlain(cr, "config", "core.autocrlf", "false"); commitPlain(cr, "crlf in index"); gitPlain(cr, "config", "core.autocrlf", "true");
+      const rc = run(cr);
+      const recC = recOf(cr);
+      commitPlain(cr, "install");
+      t("314 安装:索引里是 CRLF 的闸件 + autocrlf=true ⇒ 装入后指纹 == 提交后 HEAD 指纹", [rc.code, recC?.after === headFp(cr)], [0, true]);
+      // 空跑一遍(什么闸文件都没变)⇒ 不改写装入时的记录
+      const rAgain = run(own);
+      t("314 安装:重装没改任何闸文件 ⇒ 沿用已有清单的装入前指纹(不把它改成装入后那个值)", [rAgain.code, recOf(own)?.before === rec?.before, recOf(own)?.after === rec?.after], [0, true, true]);
+      // 取不到指纹(`.git` 是一份指向不存在目录的 gitfile:安装器的仓根检查认它在场,git 却跑不起来)⇒ 安装照常成功、清单不写两个指纹、出声
+      const bad = path.join(tmpRoot, "fp-bad");
+      fs.mkdirSync(bad, { recursive: true }); fs.writeFileSync(path.join(bad, ".git"), "gitdir: ./no-such-git-dir\n");
+      const rb = spawnSync(process.execPath, ["--no-warnings", self, "--target", bad], { encoding: "utf8", windowsHide: true, timeout: 180000, env });
+      const recB = recOf(bad);
+      t("314 安装:取不到闸指纹 ⇒ 闸件照装、清单照写但不带两个指纹、stderr 说清这次升级要三方审",
+        [fs.existsSync(path.join(bad, "scripts/hook-stop-closure.mjs")), !!recB && !recB.error, recB?.before, recB?.after, /没取到闸指纹/.test(String(rb.stderr))], [true, true, null, null, true]);
+    }
     // ② 重装幂等
     const r2 = run(a);
     t("重装:每一件都是 unchanged", [r2.code, (r2.j?.files || []).filter((f) => f.status !== "unchanged").map((f) => `${f.path}:${f.status}`)], [0, []]);

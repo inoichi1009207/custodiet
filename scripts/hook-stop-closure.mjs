@@ -5461,7 +5461,7 @@ function selfTest() {
         } else hp("305 DP 别仓证人:临时仓起不来 ⇒ 跳过", true, true);
         for (const d of [home, other]) { try { if (d) fs.rmSync(d, { recursive: true, force: true }); } catch { /* 临时目录清不掉不影响判定 */ } }
       }
-      // (批 266 原样装入的逐提交核对随 readHeadFacts 删去;整树口径的核对在 lib/gate-review.selftest.mjs「原样装入」两条。)
+      // (批 266 原样装入的逐提交核对随 readHeadFacts 删去;批 314 起原样装入只认安装器装入时记的两个指纹:判定夹具在 RULE_P.cases「314」各条,端到端在 batch-goal 自测「314」各条。)
       // 批 260(红队 a700dedc (b)-10):第四处口径——回退面 ENGINE_PATH_RE 须覆盖 ENGINE_REL 认的一切
       //   (回退面本来就允许前缀目录,`clipboard/oss/public-repo/scripts/lib/…` 也认——偏严,不要求相等)
       hp("ENGINE_PATH_RE 覆盖 ENGINE_REL", samples.filter((p) => _Pp.ENGINE_REL.test(p) && !_Pp.ENGINE_PATH_RE.test(p)).join(","), "");

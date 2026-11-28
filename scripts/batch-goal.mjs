@@ -1430,7 +1430,7 @@ function reviewNotes(rv, say) {
   const v = rv.v;
   if (v.status === "unknown") say(`提示:闸引擎审查这一项没查——${v.why}`);
   if (v.status === "first") say(`提示:闸引擎审查——到场记录里还没有基线、本批也没有开批基点,按头一回放行;这次结清记下基线 ${v.fp}`);
-  if (v.status === "vendored") say(`提示:闸引擎文件与安装清单逐个一致(原样装入的新版闸),不要求三方审;这次结清记下基线 ${v.fp}`);
+  if (v.status === "installed") say(`提示:闸引擎文件是安装器原样装入的(清单记的装入后指纹 == 现值、装入前指纹已认可),不要求三方审;这次结清记下基线 ${v.fp}`);
   if (Array.isArray(v.soft) && v.soft.length && rv.P) for (const l of rv.P.verdictLines({ soft: v.soft, fp: v.fp })) say("提示:" + l);
   if (v.cross === "sub") say("提示:跨模型那一格是 grill 同模型替补(codex 通道不可用),收尾报告须写明。");
   for (const n of v.notes || []) say(`提示:(${n})`);
@@ -2941,47 +2941,88 @@ export async function selfTest313(t) {
     const c = clear();
     return [c.status, /reason=review-missing/.test(c.stderr), /到场记录读不了/.test(c.stderr), /TypeError|at file:/.test(c.stderr)];
   }), [2, true, true, false]);
-  t("313 关账:原样装入的新版闸(清单逐个一致、源树干净)⇒ 过,基线记成 vendored", box(({ arm, g, repo, w, commit, clear, ledger }) => {
-    arm();
-    const body = "// 发布件\n";
-    w(repo, ENG, body);
-    fs.mkdirSync(path.join(repo, ".claude"), { recursive: true });
-    w(repo, ".claude/custodiet-manifest.json", JSON.stringify({ sourceClean: true, files: { [ENG]: crypto.createHash("sha256").update(body).digest("hex") } }));
-    g(repo, "add", "-f", ".claude/custodiet-manifest.json");
-    commit(repo, "install");
-    const c = clear();
-    return [c.status, baselines(rl(ledger()).rows).at(-1)?.via];
-  }), [0, "vendored"]);
-  t("313 关账:清单对不上(手改了一个闸文件)⇒ 照要三方", box(({ arm, g, repo, w, commit, clear }) => {
-    arm();
-    w(repo, ENG, "// 改过的发布件\n");
-    fs.mkdirSync(path.join(repo, ".claude"), { recursive: true });
-    w(repo, ".claude/custodiet-manifest.json", JSON.stringify({ sourceClean: true, files: { [ENG]: crypto.createHash("sha256").update("// 发布件\n").digest("hex") } }));
-    g(repo, "add", "-f", ".claude/custodiet-manifest.json");
-    commit(repo, "install+edit");
-    return [clear().status];
-  }), [2]);
-  // 审查回件 B(批 313 r1):原样装入按「相对参照变了的闸文件」核
-  const manifest = (o) => JSON.stringify({ sourceClean: true, files: Object.fromEntries(Object.entries(o).map(([p, b]) => [p, crypto.createHash("sha256").update(b).digest("hex")])) });
+  // ── 批 314:原样装入只认安装器装入时记的两个指纹(gateFpBefore / gateFpAfter)──
+  //   这里按安装器的写法手写清单(装入前现算、写完闸文件后再现算;安装器那一侧的自测在 custodiet-init);判定在 RULE_P._p.installAccepted。
   const ENG2 = "scripts/hook-stop-closure.mjs", OWN = "scripts/lib/gate-own.mjs";
-  t("313 r1 B:安装方自己的同名闸件不在清单里、升级只动清单里的件 ⇒ 过(原样装入)", box(({ arm, g, repo, w, commit, clear, ledger }) => {
-    w(repo, ENG, "// v1\n"); w(repo, OWN, "// 安装方自己的\n");
-    fs.mkdirSync(path.join(repo, ".claude"), { recursive: true });
-    w(repo, ".claude/custodiet-manifest.json", manifest({ [ENG]: "// v1\n" })); g(repo, "add", "-f", ".claude/custodiet-manifest.json"); commit(repo, "install v1");
-    arm();
-    w(repo, ENG, "// v2\n"); w(repo, ".claude/custodiet-manifest.json", manifest({ [ENG]: "// v2\n" })); g(repo, "add", "-f", ".claude/custodiet-manifest.json"); commit(repo, "install v2");
-    const c = clear();
-    return [c.status, baselines(rl(ledger()).rows).at(-1)?.via];
-  }), [0, "vendored"]);
-  t("313 r1 B:删掉一个装进来的闸文件、剩下的仍与清单一致 ⇒ 照要三方", box(({ arm, g, repo, w, commit, clear }) => {
-    w(repo, ENG, "// v1\n"); w(repo, ENG2, "// h1\n");
-    fs.mkdirSync(path.join(repo, ".claude"), { recursive: true });
-    w(repo, ".claude/custodiet-manifest.json", manifest({ [ENG]: "// v1\n", [ENG2]: "// h1\n" })); g(repo, "add", "-f", ".claude/custodiet-manifest.json"); commit(repo, "install");
-    arm();
-    fs.rmSync(path.join(repo, ENG2)); commit(repo, "drop one");
-    const c = clear();
+  const wtFp = (dir) => gateFingerprint({ dir }).fp;
+  /** 模拟一次安装:记装入前指纹 → 写闸文件 → 记装入后指纹 → 写清单(files 只列装进来的件,与安装器同)。o.after 可覆盖(写坏的清单)。 */
+  const install = (b, put, o = {}) => {
+    const before = wtFp(b.repo);
+    for (const [p, body] of Object.entries(put)) b.w(b.repo, p, body);
+    const after = wtFp(b.repo);
+    fs.mkdirSync(path.join(b.repo, ".claude"), { recursive: true });
+    const m = { name: "custodiet", sourceClean: o.sourceClean ?? true, files: Object.fromEntries(Object.keys(put).map((p) => [p, "0".repeat(64)])),
+      ...(o.noFp ? {} : { gateFpBefore: before, gateFpAfter: after }) };
+    b.w(b.repo, ".claude/custodiet-manifest.json", o.raw ?? JSON.stringify(m));
+    b.g(b.repo, "add", "-f", ".claude/custodiet-manifest.json");
+    return { before, after };
+  };
+  /** 先关一个与闸无关的批,让到场记录里有一行基线(现值 = 当时 HEAD)。 */
+  const settle = (b, n = "312") => { b.arm(n); b.w(b.repo, `src/${n}.txt`, "biz\n"); b.commit(b.repo, `biz ${n}`); return b.clear(); };
+  const seed = (b) => { b.w(b.repo, ENG, "// v1\n"); b.w(b.repo, ENG2, "// h1\n"); b.w(b.repo, OWN, "// 安装方自己的\n"); b.commit(b.repo, "gate v1"); };
+  t("314 ① 已认可状态上原样升级并提交 ⇒ 过,基线记成 installed(安装方自己的同名件不在清单文件列表里也过)", box((b) => {
+    seed(b); const c0 = settle(b);
+    b.arm(); install(b, { [ENG]: "// v2\n", [ENG2]: "// h2\n" }); b.commit(b.repo, "upgrade");
+    const c = b.clear();
+    return [c0.status, c.status, b.jrows().at(-1)?.review?.status, baselines(rl(b.ledger()).rows).at(-1)?.via];
+  }), [0, 0, "installed", "installed"]);
+  t("314 ② 升级后删掉一个装入的闸文件 ⇒ 要三方", box((b) => {
+    seed(b); settle(b);
+    b.arm(); install(b, { [ENG]: "// v2\n", [ENG2]: "// h2\n" }); fs.rmSync(path.join(b.repo, ENG2)); b.commit(b.repo, "upgrade-but-drop");
+    const c = b.clear();
     return [c.status, /reason=review-missing/.test(c.stderr)];
   }), [2, true]);
+  t("314 ③ 升级后又改了一个闸文件 ⇒ 要三方", box((b) => {
+    seed(b); settle(b);
+    b.arm(); install(b, { [ENG]: "// v2\n" }); b.w(b.repo, ENG, "// v2 + 手改\n"); b.commit(b.repo, "upgrade-then-edit");
+    return [b.clear().status];
+  }), [2]);
+  t("314 ④ 装之前树上有没审过的闸改动(装入前指纹不在已认可集合)⇒ 要三方", box((b) => {
+    seed(b); settle(b);
+    b.arm(); b.w(b.repo, OWN, "// 没审过的改动\n"); b.commit(b.repo, "unreviewed");
+    install(b, { [ENG]: "// v2\n" }); b.commit(b.repo, "upgrade");
+    const c = b.clear();
+    return [c.status, /reason=review-missing/.test(c.stderr), c.stderr.includes(OWN)];
+  }), [2, true, true]);
+  t("314 ⑤ 别的检出审过并关过账的改动合进来之后再升级(装入前指纹已认可,但不是本检出最近那条基线)⇒ 过", box((b) => {
+    seed(b); settle(b);
+    const WT = path.join(b.repo, ".claude", "worktrees", "w314");
+    b.g(b.repo, "worktree", "add", "-q", "-b", "w314", WT);
+    b.w(WT, OWN, "// 在工作树里改、审过\n"); b.commit(WT, "reviewed in wt");
+    const fw = wtFp(WT);
+    b.review("bypass", fw); b.review("falseblock", fw); b.job(fw, {}, WT);
+    const cw = b.cliAt(WT, b.E, "--arm", "313", "--cond", "甲");   // 工作树里关一个批(审过的那一版记成基线,checkout = 工作树)
+    const cw2 = b.cliAt(WT, b.E, "--clear", "--verdict", "1=达成");
+    b.g(b.repo, "merge", "-q", "--ff-only", "w314");
+    b.arm("315"); install(b, { [ENG]: "// v2\n" }); b.commit(b.repo, "upgrade");
+    const c = b.clear();
+    const bl = baselines(rl(b.ledger()).rows);
+    return [cw.status, cw2.status, bl.some((r) => r.fp === fw && r.checkout !== bl[0].checkout), c.status, b.jrows().at(-1)?.review?.status];
+  }), [0, 0, true, 0, "installed"]);
+  t("314 ⑥ 账本为空的头一回安装 ⇒ 过", box((b) => {
+    b.arm(); install(b, { [ENG]: "// v1\n", [ENG2]: "// h1\n" }); b.commit(b.repo, "first install");
+    const c = b.clear();
+    return [c.status, b.jrows().at(-1)?.review?.status];
+  }), [0, "installed"]);
+  t("314 ⑦ 清单没有两个指纹 / sourceClean 不为真 / 清单读不了 ⇒ 不算原样装入(要三方;读不了时出声)", box((b) => {
+    seed(b); settle(b);
+    b.arm(); install(b, { [ENG]: "// v2\n" }, { noFp: true }); b.commit(b.repo, "old installer");
+    const c1 = b.clear();
+    install(b, { [ENG]: "// v3\n" }, { sourceClean: false }); b.commit(b.repo, "dirty source");
+    const c2 = b.clear();
+    install(b, { [ENG]: "// v4\n" }, { raw: "{ 坏的" }); b.commit(b.repo, "broken manifest");
+    const c3 = b.clear();
+    return [c1.status, c2.status, c3.status, /安装清单读不了/.test(c3.stderr)];
+  }), [2, 2, 2, true]);
+  t("314 ⑧ 钩子侧(工作树)与关账侧(HEAD)对同一状态判词一致:升级提交后两边都是 installed;装完又改没提交 ⇒ 钩子侧已不认", box((b) => {
+    seed(b); settle(b);
+    b.arm(); install(b, { [ENG]: "// v2\n" }); b.commit(b.repo, "upgrade");
+    const g0 = JSON.parse(fs.readFileSync(path.join(b.repo, ".claude", ".batch-goal.json"), "utf8"));
+    const v = (mode) => RP.reviewVerdict(gatherReviewFacts({ dir: b.repo, mode, batch: g0, jobsDir: path.join(b.tmp, "t", "codex-run-jobs") })).status;
+    const both = [v("worktree"), v("head")];
+    b.w(b.repo, ENG, "// v2 改了没提交\n");
+    return [...both, v("worktree"), v("head")];
+  }), ["installed", "installed", "missing", "installed"]);
   t("313 出路走得通:欠审被拒后照提示记一笔 P 误报 ⇒ 重跑 --clear 放行,结清行记下那一笔的 h,基线记成 waived", box(({ arm, gate, clear, jrows, env, E, repo, ledger }) => {
     arm(); gate("改闸");
     const c1 = clear();

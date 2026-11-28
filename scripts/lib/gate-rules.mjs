@@ -2757,7 +2757,7 @@ const P_FILES = { "scripts/lib/gate-rules.mjs": "1".repeat(40) }, P_OLDFILES = {
 const pJob = (o = {}) => ({ id: "J313", state: "done", exitCode: 0, threadId: "019a5f2e-thread", resultAt: 1764300000000, top: "/repo", gateFp: P_FP, ...o });
 const pRow = (cell, o = {}) => ({ kind: "review", cell, fp: P_FP, at: "2026-11-28T08:00:00Z", origin: { tool: `toolu_${cell}` }, ...o });
 const pFacts = (o = {}) => ({ mode: "worktree", current: { fp: P_FP, files: P_FILES }, accepted: [P_OLD], lastBaseline: { fp: P_OLD, files: P_OLDFILES, at: 1764290000000 },
-  rows: [pRow("bypass"), pRow("falseblock")], jobs: { root: "/repo", list: [pJob()] }, since: 1764290000000, vendored: false, ...o });
+  rows: [pRow("bypass"), pRow("falseblock")], jobs: { root: "/repo", list: [pJob()] }, since: 1764290000000, install: null, ...o });
 const pCase = (name, o = {}, f = {}) => ({ name, text: "改了闸。", web: "同类做法", ...o, reviewFacts: pFacts(f) });
 const P_BYPASS = (prompt) => ({ type: "_gate-bypass-hunter", prompt });
 const P_FB = (prompt) => ({ type: "_gate-false-block-hunter", prompt });
@@ -3197,10 +3197,22 @@ const RULE_P = {
       } catch { out.ok = 0; }
       return out;
     },
+    // ── 原样装入(批 314):只认安装器装入那一刻记在安装清单里的两个指纹(lib/gate-review.mjs readInstallRecord)──
+    //   病史:批 313 在关账时拿清单逐文件摘要去比、再猜「相对哪个参照变了」——参照取批基点会把基点上没审过的改动跟着升级洗白,
+    //   取本检出旧基线会把别人审过合进来的改动当成不是原样的(第二轮三方一致,方向复核判该停)。改成「发生的那一刻记下来」。
+    /** 装入后指纹 == 现值(装完又改、删了装入的文件、手动动过 ⇒ 不等)。 */
+    installAfterOk(m, fp) { return !!m && typeof m.after === "string" && m.after === fp; },
+    /** 装入前指纹属于已认可集合,或已认可集合为空(头一回)。装之前树上已有没审过的闸改动 ⇒ 不在集合里 ⇒ 这次连同那些一起审。 */
+    installBeforeOk(m, accepted) { return !!m && typeof m.before === "string" && (!accepted.length || accepted.includes(m.before)); },
+    /** 原样装入 = 清单 sourceClean 为真 ∧ 装入后指纹 == 现值 ∧ 装入前指纹已认可(或集合为空)。旧版安装器写的清单没有两个指纹 ⇒ 不算。 */
+    installAccepted(facts, fp, accepted) {
+      const H = RULE_P._p, m = facts && facts.install;
+      return !!m && !m.error && m.sourceClean === true && H.installAfterOk(m, fp) && H.installBeforeOk(m, accepted);
+    },
     /** 欠不欠审。facts = lib/gate-review.mjs 的 gatherReviewFacts(收尾钩子 mode=worktree、关账 mode=head)。返回
      *  `{ status, fp, changed, anchorFp, missing, soft, cross, jobs, notes }`,status ∈
      *    unknown(现值都取不到)/ unchanged(现值在已认可的指纹里,或没有基线行时等于本批基点)/ first(没有基线行也没有基点:头一回,放行)/
-     *    vendored(原样装入的闸副本)/ ok(三格齐;跨模型通道不可用且没有替补时 soft 非空,不拒、提示)/ missing(缺格)。
+     *    installed(原样装入:安装器装入时记的装入后指纹 == 现值、装入前指纹已认可,见 installAccepted)/ ok(三格齐;跨模型通道不可用且没有替补时 soft 非空,不拒、提示)/ missing(缺格)。
      *  已认可的指纹 = 历次成功关账记下的基线(不只最后一行:各工作树共用一本,旧分支上关一个与闸无关的批不该被别的分支的基线拦;
      *  回退到某个认可过的状态同理)。没有基线行 ⇒ 退用本批基点那棵树的指纹。 */
     reviewVerdict(facts) {
@@ -3220,7 +3232,8 @@ const RULE_P = {
       }
       const changed = changedFiles(anchor && anchor.files, facts.current.files);
       const anchorFp = anchor ? anchor.fp : null;
-      if (facts.vendored === true) return { status: "vendored", fp, changed, anchorFp, notes };
+      if (facts.install && facts.install.error) notes.push(`安装清单读不了(${facts.install.error}),不算原样装入`);
+      if (H.installAccepted(facts, fp, accepted)) return { status: "installed", fp, changed, anchorFp, notes };
       const rows = (Array.isArray(facts.rows) ? facts.rows : []).filter((r) => H.rowBinds(r, fp));
       const has = (cell) => rows.some((r) => r.cell === cell);
       const missing = [];
@@ -3341,7 +3354,10 @@ const RULE_P = {
     { name: "313 到场记录不比指纹(审完又改照算)", apply: swapP({ rowBinds: () => (r) => !!r }) },
     { name: "313 不认已认可的指纹(没改闸也要三方)", apply: swapP({ acceptedHas: () => () => false }) },
     { name: "313 已认可指纹只看最后一行基线", apply: swapP({ acceptedHas: () => (acc, fp) => Array.isArray(acc) && acc.length > 0 && acc[acc.length - 1] === fp }) },
-    { name: "313 原样装入不豁免", apply: swapP({ reviewVerdict: (orig) => (f) => orig(f && typeof f === "object" ? { ...f, vendored: false } : f) }) },
+    { name: "314 原样装入不豁免", apply: swapP({ installAccepted: () => () => false }) },
+    { name: "314 去掉「装入前指纹须已认可」这一腿", apply: swapP({ installBeforeOk: () => (m) => !!m }) },
+    { name: "314 去掉「装入后指纹须等于现值」这一腿", apply: swapP({ installAfterOk: () => (m) => !!m }) },
+    { name: "314 不看 sourceClean", apply: swapP({ installAccepted: () => (f, fp, acc) => { const H = RULE_P._p, m = f && f.install; return !!m && !m.error && H.installAfterOk(m, fp) && H.installBeforeOk(m, acc); } }) },
     { name: "313 没有基线行时不退用基点(恒当头一回)", apply: swapP({ reviewVerdict: (orig) => (f) => orig(f && typeof f === "object" && !(f.accepted || []).length ? { ...f, base: null } : f) }) },
     { name: "313 替补不认(通道不可用、grill 补过也照提示)", apply: swapP({ reviewVerdict: (orig) => (f) => orig(f && typeof f === "object" ? { ...f, rows: (f.rows || []).filter((r) => r.cell !== "crossSub") } : f) }) },
     { name: "313 外部先例恒算查过", apply: swapP({ webSeen: () => () => true }) },
@@ -3361,7 +3377,12 @@ const RULE_P = {
       pCase("313:审完又改(记录绑的是旧指纹)⇒ 提示", {}, { rows: [pRow("bypass", { fp: P_OLD }), pRow("falseblock", { fp: P_OLD })] }),
       pCase("313:没有基线行、现值 != 本批基点 ⇒ 按基点比,提示", {}, { accepted: [], lastBaseline: null, base: { fp: P_OLD, files: P_OLDFILES }, rows: [] }),
       pCase("313:已认可的指纹里没有现值(只有更早的几版)⇒ 提示", {}, { accepted: [P_OLD, "1111111111111111"], rows: [pRow("bypass")] }),
-      pCase("313:清单对不上(vendored=false)⇒ 照要三格", {}, { vendored: false, rows: [] }),
+      // 批 314:原样装入只认装入时的记录(装入前 / 装入后指纹 + sourceClean)
+      pCase("314:装完又改 / 删了装入的文件(清单记的装入后指纹 != 现值)⇒ 照要三格", {}, { install: { sourceClean: true, before: P_OLD, after: "1111111111111111" }, rows: [] }),
+      pCase("314:装之前树上有没审过的闸改动(装入前指纹不在已认可集合)⇒ 照要三格", {}, { install: { sourceClean: true, before: "2222222222222222", after: P_FP }, rows: [] }),
+      pCase("314:旧版安装器的清单(没有两个指纹)⇒ 照要三格", {}, { install: { sourceClean: true, before: null, after: null }, rows: [] }),
+      pCase("314:清单 sourceClean 不为真 ⇒ 照要三格", {}, { install: { sourceClean: false, before: P_OLD, after: P_FP }, rows: [] }),
+      pCase("314:清单读不了 ⇒ 照要三格(并出声)", {}, { install: { error: "EACCES" }, rows: [] }),
       pCase("297:作业记录 threadId 空 ⇒ 缺跨模型", {}, { jobs: { root: "/repo", list: [pJob({ threadId: "" })] } }),
       pCase("297:作业记录 exitCode 非 0 ⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ exitCode: 1 })] } }),
       pCase("297:state=failed 而退出码 0 ⇒ 缺", {}, { jobs: { root: "/repo", list: [pJob({ state: "failed", exitCode: 0 })] } }),
@@ -3392,7 +3413,11 @@ const RULE_P = {
       pCase("313:回退到更早认可过的指纹 ⇒ 不提示", { web: undefined }, { accepted: [P_FP, P_OLD], rows: [] }),
       pCase("313:没有基线行、现值 == 本批基点 ⇒ 不提示", { web: undefined }, { accepted: [], lastBaseline: null, base: { fp: P_FP, files: P_FILES }, rows: [] }),
       pCase("313:没有基线行也没有基点(头一回)⇒ 不提示", { web: undefined }, { accepted: [], lastBaseline: null, noBase: true, rows: [] }),
-      pCase("313:原样装入的新版闸 ⇒ 不提示", { web: undefined }, { vendored: true, rows: [] }),
+      pCase("314:已认可状态上原样升级(装入前指纹已认可、装入后指纹 == 现值)⇒ 不提示", { web: undefined }, { install: { sourceClean: true, before: P_OLD, after: P_FP }, rows: [] }),
+      pCase("314:装入前指纹是更早认可过的(别的检出审过合进来的那一版,不是最近那条基线)⇒ 不提示", { web: undefined },
+        { accepted: ["3333333333333333", P_OLD], lastBaseline: { fp: "3333333333333333", files: P_OLDFILES, at: 1764290000000 }, install: { sourceClean: true, before: P_OLD, after: P_FP }, rows: [] }),
+      pCase("314:账本为空的头一回安装(已认可集合为空、有批基点)⇒ 不提示", { web: undefined },
+        { accepted: [], lastBaseline: null, base: { fp: P_OLD, files: P_OLDFILES }, install: { sourceClean: true, before: "4444444444444444", after: P_FP }, rows: [] }),
       pCase("313:跨模型通道不可用、grill 替补绑的是现值 ⇒ 不提示", {}, { rows: [pRow("bypass"), pRow("falseblock"), pRow("crossSub")],
         jobs: { root: "/repo", list: [pJob({ state: "failed", exitCode: 1, unavailable: { reason: "quota" } })] } }),
       pCase("297:钩子在 worktree 里跑、作业在主根 ⇒ 认", {}, { jobs: { root: "/repo/.claude/worktrees/b1", list: [pJob({ top: "/repo" })] } }),

@@ -1087,6 +1087,10 @@ export async function runSelfTest({ self }) {
       }
     });
     const fake = (top, out) => (cmd, args) => (cmd === "git" ? (top ? { status: 0, stdout: `${top}\n` } : { status: 128, stdout: "" }) : { status: out ? 0 : 1, stdout: out || "" });
+    t("314 没取到闸指纹 ⇒ 输出里明说一行(关账时跨模型那一格不会认它);取到了 ⇒ 不说", () => {
+      eq(/没取到闸指纹[\s\S]*跨模型那一格不会认它/.test(String(selfMod.gateFpNote({}))), true);
+      eq(selfMod.gateFpNote({ gateFp: "a1b2c3d4e5f60718" }), null);
+    });
     t("313 launchGateFp:显式 --fp 优先(不跑工具);取不到顶层 / 那棵树没装闸 ⇒ 不带", () => {
       eq(JSON.stringify(launchGateFp(sandbox, "a1b2c3d4e5f60718", fake("/repo", null))), JSON.stringify({ gateFp: "a1b2c3d4e5f60718", gateTop: "/repo", gateFpHow: "flag" }));
       eq(JSON.stringify(launchGateFp(sandbox, null, fake(null, null))), "{}");

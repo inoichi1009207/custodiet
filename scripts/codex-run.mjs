@@ -485,6 +485,11 @@ export function launchGateFp(cwd, explicit, run = (cmd, args) => spawnSync(cmd, 
   } catch { return {}; }
 }
 
+/** 批 314:没取到闸指纹时要明说的那一行(原来静默)。取到了 ⇒ null。 */
+export function gateFpNote(gate) {
+  return gate && gate.gateFp ? null : "NOTE 没取到闸指纹,这次作业的记录不带指纹,关账时跨模型那一格不会认它(被审的树没装闸、不是 git 仓,或 gate-review --gate-fp 跑失败;要算数就加 --fp <指纹>)\n";
+}
+
 export const POLL_EXPIRED_EXIT = 3;
 const readText = (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return null; } };
 
@@ -987,6 +992,7 @@ async function main() {
 
   const slug = deriveSlug(taskPath, opts.slug);
   const id = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+  const gate = launchGateFp(cwd, opts.fp);   // 批 313 / 314:闸引擎指纹(规则 P 的跨模型格按它认)
   const { file: result, fellBack } = resolveResultPath({ cwd, slug, explicitOut: opts.out, id });
   const repoBrief = opts.withRepoBrief ? resolveRepoBrief(cwd) : null;
 
@@ -1002,7 +1008,7 @@ async function main() {
     // 批 305:任务书检查结果只留在作业台账(taskbookCheck / taskbookFailed;结果件头部不变,见 resultHeader);--resume 不记
     ...taskbookLedger(tbMode, tbRes),
     // 批 313:闸引擎指纹(规则 P 的跨模型格按它认;见 launchGateFp)
-    ...launchGateFp(cwd, opts.fp),
+    ...gate,
   });
 
   // worker 起成 detached:父进程退出不带走它,这样「转后台」才真的成立。
@@ -1017,6 +1023,7 @@ async function main() {
   });
   worker.unref();
 
+  { const note = gateFpNote(gate); if (note) process.stdout.write(note); }
   if (fellBack) {
     process.stdout.write(`NOTE clipboard/ 不在场,结果件退回临时目录:${result}\n`);
   }

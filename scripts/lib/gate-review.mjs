@@ -50,15 +50,22 @@ export const CUSTODIET_MANIFEST = ".claude/custodiet-manifest.json";
 /** codex-run 的作业目录(与 codex-run.mjs 的 JOB_ROOT 同一算法;那边改了这里要跟)。 */
 export const JOB_ROOT = path.join(os.tmpdir(), "codex-run-jobs");
 
+let _lastErr = null;
+/** 最近一次取指纹失败的原因(哪一步 + git 的 stderr 首行)。gateFingerprint 返回 null 时 `--gate-fp` 拿它报错(批 314)。 */
+export const fpError = () => _lastErr;
+const fail = (why) => { _lastErr = why; return null; };
 const git = (dir, args, input, env) => {
   const r = spawnSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true, timeout: 20000, maxBuffer: 32 * 1024 * 1024, input, env: env || process.env });
-  return r && r.status === 0 && typeof r.stdout === "string" ? r.stdout : null;
+  if (r && r.status === 0 && typeof r.stdout === "string") return r.stdout;
+  const e = r && r.error ? String(r.error.code || r.error.message) : String((r && r.stderr) || "").trim().split(/\r?\n/)[0];
+  _lastErr = `git ${args[0]} 失败${r && r.status !== null && r.status !== undefined ? `(退出码 ${r.status})` : ""}${e ? `:${e.slice(0, 200)}` : ""}`;
+  return null;
 };
 
 /** 这棵工作树的仓根、git 公共目录与主检出。不在 git 仓里 / git 跑不起来 ⇒ null。 */
 export function repoInfo(dir = process.cwd()) {
   const out = git(dir, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]);
-  if (!out) return null;
+  if (!out) return fail(`${dir} 不是 git 仓,或 git 跑不起来——${_lastErr || "rev-parse 没有输出"}`);
   const [top, common] = out.split(/\r?\n/).map((s) => s.trim());
   if (!top || !common) return null;
   const main = path.basename(common).toLowerCase() === ".git" ? path.dirname(common) : common;
@@ -92,7 +99,7 @@ export function worktreeFiles(top) {
   const idxOut = git(top, ["ls-files", "-s", "-z", "--", "scripts"]);
   const dirtyOut = git(top, ["diff-files", "--name-only", "-z", "--", "scripts"]);
   const untrOut = git(top, ["ls-files", "-z", "-o", "--exclude-standard", "--", "scripts"]);
-  if (idxOut === null || dirtyOut === null || untrOut === null) return null;
+  if (idxOut === null || dirtyOut === null || untrOut === null) return fail(`读工作树的闸文件清单那一步:${_lastErr}`);
   const idx = parseStage(idxOut), dirty = new Set(dirtyOut.split("\0").filter(Boolean));
   const files = {}, need = [];
   for (const [p, e] of Object.entries(idx)) {
@@ -102,7 +109,7 @@ export function worktreeFiles(top) {
   for (const p of [...new Set(untrOut.split("\0").filter(Boolean))]) if (ENGINE_REL.test(p) && onDisk(p) && !(p in files) && !need.includes(p)) need.push(p);
   if (!need.length) return files;
   const gp = git(top, ["rev-parse", "--git-path", "index"]);
-  if (gp === null) return null;
+  if (gp === null) return fail(`临时索引那一步(找真实索引的位置):${_lastErr}`);
   const real = path.resolve(top, gp.trim());
   let tdir = null;
   try {
@@ -110,19 +117,21 @@ export function worktreeFiles(top) {
     const tidx = path.join(tdir, "index");
     if (fs.existsSync(real)) fs.copyFileSync(real, tidx);
     const env = { ...process.env, GIT_INDEX_FILE: tidx };
-    if (git(top, ["add", "--", ...need], undefined, env) === null) return null;
-    const got = parseStage(git(top, ["ls-files", "-s", "-z", "--", ...need], undefined, env));
-    for (const p of need) { if (!got[p] || got[p].stage !== "0") return null; files[p] = got[p].blob; }
+    if (git(top, ["add", "--", ...need], undefined, env) === null) return fail(`临时索引那一步(在索引副本里 git add 改过 / 未跟踪的闸文件):${_lastErr}`);
+    const back = git(top, ["ls-files", "-s", "-z", "--", ...need], undefined, env);
+    if (back === null) return fail(`临时索引那一步(从索引副本读回 blob):${_lastErr}`);
+    const got = parseStage(back);
+    for (const p of need) { if (!got[p] || got[p].stage !== "0") return fail(`临时索引那一步:索引副本里没读到 ${p} 的 blob`); files[p] = got[p].blob; }
     return files;
-  } catch { return null; }
+  } catch (e) { return fail(`临时索引那一步(复制索引 / 临时目录):${String((e && e.code) || e).slice(0, 120)}`); }
   finally { if (tdir) { try { fs.rmSync(tdir, { recursive: true, force: true }); } catch { /* 清不掉不判 */ } } }
 }
 
 /** 某个提交那棵树的闸文件清单。取不到(提交不存在、git 失败)⇒ null。 */
 export function treeFiles(top, rev) {
-  if (typeof rev !== "string" || !rev.trim() || /^-/.test(rev)) return null;
+  if (typeof rev !== "string" || !rev.trim() || /^-/.test(rev)) return fail(`提交名不像提交:${String(rev).slice(0, 40)}`);
   const out = git(top, ["ls-tree", "-r", "-z", "--full-tree", `${rev}^{tree}`, "--", "scripts"]);
-  if (out === null) return null;
+  if (out === null) return fail(`读提交 ${String(rev).slice(0, 40)} 的树那一步(提交不存在?):${_lastErr}`);
   const files = {};
   for (const ent of out.split("\0").filter(Boolean)) {
     const m = /^(\d+) (\w+) ([0-9a-f]{40,64})\t(.+)$/i.exec(ent);
@@ -176,50 +185,18 @@ export function appendLedger(file, rows) {
   } catch (e) { return { ok: false, error: String((e && e.code) || e).slice(0, 80) }; }
 }
 
-/** 内容摘要 = CRLF 归一为 LF 后的 sha256(与安装器写清单的口径一致)。 */
-export const contentDigest = (s) => crypto.createHash("sha256").update(String(s).replace(/\r\n/g, "\n"), "utf8").digest("hex");
-
-/** 原样装入的整树核法(参照清单取不到时的退路,见 vendoredChange):清单(`.claude/custodiet-manifest.json`,源树干净)逐个覆盖这份清单里的每个闸文件,且内容摘要相等。
- *  与改前 P 的 `vendoredEngine` 同一认法,只是对象从「一个提交里改到的闸文件」换成「整棵树的闸文件」。
- *  readText(相对路径) ⇒ 内容或 null。任何一步取不到 ⇒ false(偏严:照旧要三方)。 */
-export function vendoredTree(files, readText) {
-  try {
-    const paths = Object.keys(files || {});
-    if (!paths.length) return false;
-    const m = JSON.parse(String(readText(CUSTODIET_MANIFEST) || ""));
-    const want = m && typeof m.files === "object" && m.files ? m.files : null;
-    if (!want || m.sourceClean !== true) return false;
-    return paths.every((p) => {
-      const w = want[p];
-      if (typeof w !== "string" || !/^[0-9a-f]{64}$/i.test(w)) return false;
-      const body = readText(p);
-      return typeof body === "string" && contentDigest(body) === w.toLowerCase();
-    });
-  } catch { return false; }
-}
-
-/** 原样装入(审查回件 B,批 313 r1):相对参照 `ref`(本检出最近一条基线行的文件清单;没有就是批基点那棵树的)**变了的那些闸文件**
- *  全部在树里、在清单里、内容摘要与清单一致,且没有任何闸文件相对参照被删掉 ⇒ 真。
- *  只核变了的:安装方自己的同名闸件(不在清单里、本批没动)不该让升级豁免整个失效(误拦猎手 FB-5:真实安装方仓 28 个里 4 个不在清单)。
- *  删掉一个装进来的闸文件、剩下的仍一致 ⇒ 不算(红队 BP-5;改前的逐提交认法也明写删除 / 改名不算)。
- *  ref 取不到(null)⇒ 退回整树核法 vendoredTree(偏严)。清单缺失 / 坏 / sourceClean 不为真 ⇒ 假。变了的集合为空 ⇒ 假(那是「没变」,走不到这里)。 */
-export function vendoredChange(files, ref, readText) {
-  if (!ref || typeof ref !== "object") return vendoredTree(files, readText);
-  try {
-    const cur = files || {};
-    if (Object.keys(ref).some((p) => !(p in cur))) return false;
-    const changed = Object.keys(cur).filter((p) => cur[p] !== ref[p]);
-    if (!changed.length) return false;
-    const m = JSON.parse(String(readText(CUSTODIET_MANIFEST) || ""));
-    const want = m && typeof m.files === "object" && m.files ? m.files : null;
-    if (!want || m.sourceClean !== true) return false;
-    return changed.every((p) => {
-      const w = want[p];
-      if (typeof w !== "string" || !/^[0-9a-f]{64}$/i.test(w)) return false;
-      const body = readText(p);
-      return typeof body === "string" && contentDigest(body) === w.toLowerCase();
-    });
-  } catch { return false; }
+/** 批 314:安装器装入时记在安装清单里的那两个指纹(`.claude/custodiet-manifest.json` 的 `gateFpBefore` / `gateFpAfter`,与 `sourceClean`)。
+ *  「原样装入」只认这份装入时的记录(判定在 RULE_P._p.installAccepted):关账时不再拿逐文件摘要去比、也不再猜参照
+ *  (批 313 第二轮:参照取批基点会把基点上没审过的改动洗白,取本检出旧基线会把别人审过合进来的改动当成不是原样的)。
+ *  readText(相对路径) ⇒ 内容或 null。返回 `{ sourceClean, before, after }`(字段缺 / 形状不对 ⇒ 该字段 null)、清单不在 ⇒ null、读不了 / 坏 ⇒ `{ error }`。 */
+export function readInstallRecord(readText) {
+  let raw = null;
+  try { raw = readText(CUSTODIET_MANIFEST); } catch (e) { return { error: String((e && e.code) || e).slice(0, 80) }; }
+  if (raw === null || raw === undefined) return null;
+  let m; try { m = JSON.parse(String(raw)); } catch { return { error: "安装清单不是合法 JSON" }; }
+  if (!m || typeof m !== "object" || Array.isArray(m)) return { error: "安装清单不是对象" };
+  const fp = (v) => (typeof v === "string" && new RegExp(`^${FP_RE_SRC}$`).test(v) ? v : null);
+  return { sourceClean: m.sourceClean === true, before: fp(m.gateFpBefore), after: fp(m.gateFpAfter) };
 }
 
 /** 作业目录(cwd 往上找第一个含 `.git` 的祖先;不起 git)。找不到 ⇒ null。 */
@@ -269,9 +246,9 @@ export function readJobRecords(fp, since = null, dir = JOB_ROOT) {
  *  batch = 批状态({ baseCommit, armedAt },可缺)。返回 `{ error }` = 现值都取不到。 */
 export function gatherReviewFacts({ dir = process.cwd(), mode = "head", batch = null, jobsDir = JOB_ROOT } = {}) {
   const info = repoInfo(dir);
-  if (!info) return { error: "不在 git 仓里或 git 跑不起来" };
+  if (!info) return { error: fpError() || "不在 git 仓里或 git 跑不起来" };
   const files = mode === "worktree" ? worktreeFiles(info.top) : treeFiles(info.top, "HEAD");
-  if (!files) return { error: mode === "worktree" ? "取不到工作树的闸文件清单" : "取不到 HEAD 的闸文件清单" };
+  if (!files) return { error: `${mode === "worktree" ? "取不到工作树的闸文件清单" : "取不到 HEAD 的闸文件清单"}:${fpError() || "原因没记下"}` };
   const current = { fp: combineFp(files), files };
   const ledger = ledgerFile(info);
   const led = readLedger(ledger);
@@ -293,14 +270,10 @@ export function gatherReviewFacts({ dir = process.cwd(), mode = "head", batch = 
     }
     if (facts.noBase || facts.baseError || (facts.base && facts.base.fp === current.fp)) return facts;
   }
-  // 原样装入的参照(审查回件 B):本检出最近一条基线行的文件清单;没有就批基点那棵树的;都取不到 ⇒ null(整树核)
-  const ownB = baselines.filter((r) => r.checkout === info.top && r.files && typeof r.files === "object").at(-1);
-  let ref = ownB ? ownB.files : (facts.base ? facts.base.files : null);
-  if (!ref && base) ref = treeFiles(info.top, base);
-  facts.vendored = vendoredChange(files, ref, mode === "worktree"
-    ? (rel) => { try { return fs.readFileSync(path.join(info.top, rel), "utf8"); } catch { return null; } }
-    : (rel) => git(info.top, ["show", `HEAD:${rel}`]));
-  if (facts.vendored) return facts;
+  // 批 314:原样装入只看安装器装入时的记录(判定在规则侧);钩子侧读工作树里的清单,关账侧读 HEAD 里的
+  facts.install = readInstallRecord(mode === "worktree"
+    ? (rel) => { try { return fs.readFileSync(path.join(info.top, rel), "utf8"); } catch (e) { if (e && e.code === "ENOENT") return null; throw e; } }
+    : (rel) => (git(info.top, ["cat-file", "-e", `HEAD:${rel}`]) === null ? null : (() => { const t = git(info.top, ["show", `HEAD:${rel}`]); if (t === null) throw new Error(_lastErr || "git show 失败"); return t; })()));
   const armed = ms(batch && batch.armedAt);
   const since = [armed, facts.lastBaseline && facts.lastBaseline.at].filter(Number.isFinite);
   facts.since = since.length ? Math.max(...since) : null;
@@ -315,12 +288,12 @@ if (path.resolve(process.argv[1] || "") === path.resolve(SELF)) {
   const val = (k) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : undefined; };
   if (argv.includes("--self-test")) {
     const { selfTest } = await import("./gate-review.selftest.mjs");
-    process.exit(selfTest({ ENGINE_REL, ENGINE_PATHSPECS, CUSTODIET_MANIFEST, repoInfo, combineFp, worktreeFiles, treeFiles, gateFingerprint, changedFiles, ledgerFile, readLedger, appendLedger, contentDigest, vendoredTree, vendoredChange, readJobRecords, gatherReviewFacts }));
+    process.exit(selfTest({ ENGINE_REL, ENGINE_PATHSPECS, CUSTODIET_MANIFEST, repoInfo, combineFp, worktreeFiles, treeFiles, gateFingerprint, changedFiles, ledgerFile, readLedger, appendLedger, readInstallRecord, fpError, readJobRecords, gatherReviewFacts }));
   }
   if (argv.includes("--gate-fp")) {
     const dir = val("--dir") || process.cwd(), rev = val("--rev") || null;
     const r = gateFingerprint({ dir, rev });
-    if (!r) { console.error(`取不到闸引擎指纹:${dir}${rev ? ` @ ${rev}` : ""} 不是 git 仓,或 git 跑不起来 / 提交不存在`); process.exit(1); }
+    if (!r) { console.error(`取不到闸引擎指纹(${dir}${rev ? ` @ ${rev}` : ""}):${fpError() || "原因没记下"}`); process.exit(1); }
     console.log(`GATE_FP=${r.fp}`);
     if (argv.includes("--list")) for (const p of sortedPaths(r.files)) console.log(`${r.files[p].slice(0, 12)} ${p}`);
     process.exit(0);

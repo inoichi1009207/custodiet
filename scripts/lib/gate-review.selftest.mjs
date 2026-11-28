@@ -87,38 +87,28 @@ export function selfTest(R) {
     t("记录:路径是目录(读不了)⇒ 空 + error,不抛", (() => { const r = R.readLedger(path.join(tmp, "l")); return [r.rows.length, typeof r.error === "string"]; })(), [0, true]);
     t("记录:写不了 ⇒ ok=false,不抛", R.appendLedger(path.join(tmp, "l", ".claude", ".review-ledger.jsonl", "x"), [{ fp: "0123456789abcdef" }]).ok, false);
 
-    // ── 原样装入 ──
-    const files = { [ENG]: "x", [ENG2]: "y" };
-    const man = (o) => JSON.stringify({ sourceClean: true, files: { [ENG]: R.contentDigest("A\n"), [ENG2]: R.contentDigest("B\n") }, ...o });
-    const rd = (m, a = "A\r\n", b = "B\n") => (rel) => (rel === R.CUSTODIET_MANIFEST ? m : rel === ENG ? a : rel === ENG2 ? b : null);
-    t("原样装入:每个闸文件都在清单里且摘要相等(CRLF 归一)⇒ 真", R.vendoredTree(files, rd(man())), true);
-    t("原样装入反例:改过一个 / 清单缺一条 / 源树不干净 / 清单坏 / 空清单 ⇒ 假",
-      [R.vendoredTree(files, rd(man(), "A2\n")), R.vendoredTree({ ...files, "scripts/lib/gate-x.mjs": "z" }, rd(man())), R.vendoredTree(files, rd(man({ sourceClean: false }))),
-        R.vendoredTree(files, rd("{")), R.vendoredTree({}, rd(man()))], [false, false, false, false, false]);
-    // 审查回件 B(批 313 r1):原样装入只核「相对参照变了的那些闸文件」;参照里有、现在没了 ⇒ 不算;参照取不到 ⇒ 退回整树核法
+    // ── 安装记录(批 314:原样装入只认安装器装入时记的两个指纹;判定在 RULE_P._p.installAccepted)──
     {
-      const OWN = "scripts/lib/gate-own.mjs";   // 安装方自己的同名件:不在清单里,本批没动它
-      const cur = { [ENG]: "x2", [ENG2]: "y", [OWN]: "o" }, ref = { [ENG]: "x1", [ENG2]: "y", [OWN]: "o" };
-      const rd2 = (m, a = "A\r\n") => (rel) => (rel === R.CUSTODIET_MANIFEST ? m : rel === ENG ? a : rel === ENG2 ? "B\n" : rel === OWN ? "mine\n" : null);
-      const cases = {
-        own: [cur, ref, rd2(man())],                                   // 只变了清单里的那一个、安装方自己的件没动 ⇒ 真
-        del: [{ [ENG]: "x2", [OWN]: "o" }, ref, rd2(man())],           // 删掉一个装进来的闸文件、剩下的一致 ⇒ 假
-        edit: [cur, ref, rd2(man(), "A2\n")],                          // 变了的那个与清单不一致 ⇒ 假
-        newOwn: [{ ...cur, "scripts/lib/gate-new.mjs": "n" }, ref, rd2(man())],   // 新加一个不在清单里的闸文件 ⇒ 假
-        dirty: [cur, ref, rd2(man({ sourceClean: false }))],
-        noRef: [cur, null, rd2(man())],                                // 参照取不到 ⇒ 整树核(OWN 不在清单)⇒ 假
-      };
-      const run = (fn) => Object.fromEntries(Object.entries(cases).map(([k, a]) => [k, fn(...a)]));
-      const want = { own: true, del: false, edit: false, newOwn: false, dirty: false, noRef: false };
-      t("313 r1 B:原样装入按「相对参照变了的闸文件」核(安装方自己的同名件不拦升级;删掉一个装进来的不算;参照取不到退回整树)", run(R.vendoredChange), want);
-      // 变异对照:退回改前两种错法,各自至少被上面一条用例逮住
-      const mutants = {
-        "整树核(安装方同名件让豁免整个失效)": (c, r, rt) => R.vendoredTree(c, rt),
-        "不看删除(删掉一个装进来的闸文件仍算原样装入)": (c, r, rt) => R.vendoredChange(c, r ? Object.fromEntries(Object.entries(r).filter(([p]) => p in c)) : r, rt),
-      };
-      t("313 r1 B 变异:两种错法各被至少一条用例逮住", Object.entries(mutants).map(([n, fn]) => [n, JSON.stringify(run(fn)) !== JSON.stringify(want)]),
-        Object.keys(mutants).map((n) => [n, true]));
+      const FPA = "a1b2c3d4e5f60718", FPB = "0f0e0d0c0b0a0908";
+      const rt = (raw) => (rel) => (rel === R.CUSTODIET_MANIFEST ? raw : null);
+      t("314 安装记录:两个指纹 + sourceClean 照读;清单不在 ⇒ null",
+        [R.readInstallRecord(rt(JSON.stringify({ sourceClean: true, gateFpBefore: FPB, gateFpAfter: FPA, files: {} }))), R.readInstallRecord(rt(null))],
+        [{ sourceClean: true, before: FPB, after: FPA }, null]);
+      t("314 安装记录:旧版清单(没有两个指纹)/ 指纹形状不对 ⇒ 该字段 null;sourceClean 不是 true ⇒ false",
+        [R.readInstallRecord(rt(JSON.stringify({ sourceClean: true, files: {} }))), R.readInstallRecord(rt(JSON.stringify({ sourceClean: "yes", gateFpBefore: "x", gateFpAfter: FPA.toUpperCase() })))],
+        [{ sourceClean: true, before: null, after: null }, { sourceClean: false, before: null, after: null }]);
+      t("314 安装记录:坏 JSON / 不是对象 / 读的时候抛错 ⇒ { error },不抛",
+        [typeof R.readInstallRecord(rt("{ 坏")).error, typeof R.readInstallRecord(rt("[1]")).error, typeof R.readInstallRecord(() => { throw Object.assign(new Error("x"), { code: "EACCES" }); }).error],
+        ["string", "string", "string"]);
     }
+    // ── 取不到指纹时说出真实原因(批 314:原来一律说「不是 git 仓」)──
+    t("314 --gate-fp 失败原因:不是仓 / 提交不存在 各自说清是哪一步", (() => {
+      const ceil0 = process.env.GIT_CEILING_DIRECTORIES; process.env.GIT_CEILING_DIRECTORIES = path.dirname(tmp);
+      R.gateFingerprint({ dir: tmp }); const e1 = String(R.fpError());
+      if (ceil0 === undefined) delete process.env.GIT_CEILING_DIRECTORIES; else process.env.GIT_CEILING_DIRECTORIES = ceil0;
+      R.gateFingerprint({ dir: A, rev: "deadbeef" }); const e2 = String(R.fpError());
+      return [/不是 git 仓/.test(e1), /读提交 deadbeef 的树那一步/.test(e2), /git ls-tree 失败/.test(e2)];
+    })(), [true, true, true]);
 
     // ── 作业记录 ──
     const J = path.join(tmp, "jobs"); fs.mkdirSync(J);
@@ -136,11 +126,11 @@ export function selfTest(R) {
     w(C, ".gitignore", ".claude/\n"); w(C, ENG, "v1\n"); commit(C, "init");
     const base = g(C, "rev-parse", "HEAD").stdout.trim();
     const f0 = R.gatherReviewFacts({ dir: C, batch: { baseCommit: base }, jobsDir: J });
-    t("取数:没有基线行、现值 == 基点 ⇒ 到此为止(不核清单、不读作业)", [f0.accepted.length, f0.base && f0.base.fp === f0.current.fp, "vendored" in f0, "jobs" in f0], [0, true, false, false]);
+    t("取数:没有基线行、现值 == 基点 ⇒ 到此为止(不核清单、不读作业)", [f0.accepted.length, f0.base && f0.base.fp === f0.current.fp, "install" in f0, "jobs" in f0], [0, true, false, false]);
     t("取数:没有基线行也没有基点 ⇒ noBase", R.gatherReviewFacts({ dir: C, jobsDir: J }).noBase, true);
     w(C, ENG, "v2\n"); commit(C, "gate");
     const f1 = R.gatherReviewFacts({ dir: C, batch: { baseCommit: base, armedAt: "2026-11-28T00:30:00Z" }, jobsDir: J });
-    t("取数:改了闸 ⇒ 带基点清单、读作业记录(since = 批武装时刻)", [f1.base.fp !== f1.current.fp, f1.vendored, Array.isArray(f1.jobs.list), f1.since], [true, false, true, Date.parse("2026-11-28T00:30:00Z")]);
+    t("取数:改了闸 ⇒ 带基点清单、读作业记录(since = 批武装时刻)", [f1.base.fp !== f1.current.fp, f1.install, Array.isArray(f1.jobs.list), f1.since], [true, null, true, Date.parse("2026-11-28T00:30:00Z")]);
     R.appendLedger(R.ledgerFile(R.repoInfo(C)), [{ kind: "baseline", fp: f1.current.fp, files: f1.current.files, at: "2026-11-28T02:00:00Z", checkout: R.repoInfo(C).top }]);
     const f2 = R.gatherReviewFacts({ dir: C, batch: { baseCommit: base }, jobsDir: J });
     t("取数:现值在基线里 ⇒ 到此为止(零开销)", [f2.accepted.includes(f2.current.fp), "base" in f2, "jobs" in f2], [true, false, false]);
