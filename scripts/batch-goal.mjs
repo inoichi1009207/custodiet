@@ -1416,6 +1416,12 @@ export async function reviewGate(g, io = {}) {
   if (!P || typeof P.reviewVerdict !== "function") return { v: { status: "unknown", why: "本仓的规则 P 没有 reviewVerdict(闸版本对不上)", notes: [] }, facts, P: null };
   return { v: P.reviewVerdict(facts), facts, P };
 }
+/** 批 317:拒绝首行的原因段——到场记录读不了时先说读不了、这次判不了(文案与收尾钩子同一处:RULE_P._p.ledgerUnreadable);
+ *  只是文案,判定不变。规则载入不了 / 旧版规则没有这个函数 ⇒ 用原句。 */
+function reviewHeadWhy(rv, fallback) {
+  const err = rv && rv.facts && rv.facts.ledgerError;
+  return err && rv.P && typeof rv.P.ledgerUnreadable === "function" ? rv.P.ledgerUnreadable(err) : fallback;
+}
 /** 拒绝 / 报告那段话(--clear 与 --dry-check 共用)。 */
 function printReview(rv, g, head) {
   console.error(head);
@@ -2939,8 +2945,10 @@ export async function selfTest313(t) {
     arm(); gate("改闸"); void fp();
     fs.mkdirSync(ledger(), { recursive: true });
     const c = clear();
-    return [c.status, /reason=review-missing/.test(c.stderr), /到场记录读不了/.test(c.stderr), /TypeError|at file:/.test(c.stderr)];
-  }), [2, true, true, false]);
+    // 批 317 文案:拒绝首行先说读不了、这次判不了,出路是排除占用后重跑(判定不变:照拒)
+    return [c.status, /reason=review-missing/.test(c.stderr), /到场记录读不了/.test(c.stderr), /TypeError|at file:/.test(c.stderr),
+      /^拒绝结清:到场记录读不了\([^)\n]+\),这次判不了——排除占用后重跑 `--clear`;读不了的问题不解决,派审也记不上/m.test(c.stderr)];
+  }), [2, true, true, false, true]);
   // ── 批 314:原样装入只认安装器装入时记的两个指纹(gateFpBefore / gateFpAfter)──
   //   这里按安装器的写法手写清单(装入前现算、写完闸文件后再现算;安装器那一侧的自测在 custodiet-init);判定在 RULE_P._p.installAccepted。
   const ENG2 = "scripts/hook-stop-closure.mjs", OWN = "scripts/lib/gate-own.mjs";
@@ -3525,7 +3533,7 @@ if (argv.includes("--clear")) {
       if (!reviewWaived) {
         refuse("review-missing");
         console.error(`BATCH-GOAL-CLEAR-REFUSED batch=${prev.batch} reason=review-missing`);
-        printReview(rv, prev, "拒绝结清:本批改了闸引擎文件,红队猎手 / 误拦猎手 / 跨模型三方没在现值指纹上审齐(规则 P;判定与收尾钩子同一个函数,只是换到关账这一步问)。");
+        printReview(rv, prev, `拒绝结清:${reviewHeadWhy(rv, "本批改了闸引擎文件,红队猎手 / 误拦猎手 / 跨模型三方没在现值指纹上审齐")}(规则 P;判定与收尾钩子同一个函数,只是换到关账这一步问)。`);
         process.exit(2);
       }
       console.error(`提示:闸引擎审查没审齐(缺 ${(rv.v.missing || []).join("、")}),按本批记的 P 误报放行(${String(reviewWaived.h).slice(0, 8)} ${String(reviewWaived.why || "").slice(0, 80)});收尾报告须写明。`);
@@ -4231,7 +4239,7 @@ if (argv.includes("--dry-check")) {
   const rvReport = () => {
     if (rvBad) {
       console.error("BATCH-GOAL-DRY-CHECK reason=review-missing");
-      printReview(rv, g, `批 ${g.batch}:关账前还有 1 条未过——本批改了闸引擎文件,三方没在现值指纹上审齐(规则 P;--clear 会以 review-missing 拒)。`);
+      printReview(rv, g, `批 ${g.batch}:关账前还有 1 条未过——${reviewHeadWhy(rv, "本批改了闸引擎文件,三方没在现值指纹上审齐")}(规则 P;--clear 会以 review-missing 拒)。`);
     } else if (rvWaived) console.log(`提示:闸引擎审查没审齐,按本批记的 P 误报放行(${String(rvWaived.h).slice(0, 8)});收尾报告须写明。`);
     else reviewNotes(rv, (l) => console.log(l));
   };

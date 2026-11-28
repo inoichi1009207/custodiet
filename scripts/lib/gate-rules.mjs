@@ -1324,7 +1324,7 @@ const RULE_K = {
     return `批 ${g.batch || "?"}:${hits[0]}。\n` +
       `      出路:看这次 batch-goal --clear 的输出找拒因(可执行判据未过 / 有未提交的已跟踪改动 / 判不了工作树 / ` +
       `adr-missing 登记的决定还没有 ADR / diary-missing 登记的成果在产品日记里没有本批行 / ` +
-      `obligation-unknown 判不了决定或成果的核对),` +
+      `obligation-unknown 判不了决定或成果的核对 / review-missing 改了闸引擎文件而三方没在现值指纹上审齐),` +
       `修好后重跑 --clear;登记错了的决定或成果用 batch-goal --withdraw <编号> --reason "<理由>" 撤回;` +
       `真要放弃本批,明说并留痕;要停下问用户,标 ⏸ 并写明停工类别。`;
   },
@@ -3255,6 +3255,8 @@ const RULE_P = {
       else missing.push("cross");
       return { status: missing.length ? "missing" : "ok", fp, changed, anchorFp, missing, soft, cross, jobs: cx.seen.slice(0, 5), notes };
     },
+    /** 批 317:到场记录读不了时那句话(收尾钩子 P 提示的首行、batch-goal 关账拒绝的首行同用)。只是文案:判定不变(读不了 ⇒ 缺格照算)。 */
+    ledgerUnreadable(err) { return `到场记录读不了(${err}),这次判不了——排除占用后重跑 \`--clear\`;读不了的问题不解决,派审也记不上`; },
     CELL_NAME: { bypass: "红队猎手 `_gate-bypass-hunter`", falseblock: "误拦猎手 `_gate-false-block-hunter`", cross: "跨模型(codex)", crossSub: "跨模型替补(grill)" },
     /** 每一缺格怎么补(提示与拒绝同用)。o.base = 本批开批基点(给误拦猎手的 --base 一个现成的值)。 */
     cellFix(c, v, o = {}) {
@@ -3298,7 +3300,7 @@ const RULE_P = {
       let facts = null; try { facts = ctx.reviewFacts(); } catch { facts = null; }
       const v = H.reviewVerdict(facts);
       const web = (v.status === "missing" || v.status === "ok") && !H.webSeen(ctx);
-      if (v.status === "missing" || (Array.isArray(v.soft) && v.soft.length) || web) hits.push({ kind: "verdict", v, web });
+      if (v.status === "missing" || (Array.isArray(v.soft) && v.soft.length) || web) hits.push({ kind: "verdict", v, web, ledgerError: (facts && facts.ledgerError) || null });
     }
     return hits;
   },
@@ -3315,7 +3317,9 @@ const RULE_P = {
     // 首行要自足:收尾钩子给模型的只有每条命中的首行(brief),后面几行只进 stderr / 日志。
     const SHORT = { bypass: "红队猎手", falseblock: "误拦猎手", cross: "跨模型", crossSub: "grill 替补" };
     const head = [];
-    if (v && v.status === "missing") head.push(`改了闸引擎文件,现值指纹 ${v.fp} 上还缺 ${(v.missing || []).map((c) => SHORT[c] || c).join("、")}——` +
+    // 批 317:到场记录读不了 ⇒ 首行先说读不了、这次判不了(教人派审在这时没用:派了也记不上)
+    if (v && v.status === "missing" && vh.ledgerError) head.push(H.ledgerUnreadable(vh.ledgerError));
+    else if (v && v.status === "missing") head.push(`改了闸引擎文件,现值指纹 ${v.fp} 上还缺 ${(v.missing || []).map((c) => SHORT[c] || c).join("、")}——` +
       `两只猎手的派单写 \`--fp ${v.fp}\`(误拦猎手另写一个 \`--base <改动前的提交>\`),跨模型用 codex-run(作业记录自动带指纹);缺着关账,\`batch-goal --clear\` 会以 review-missing 拒`);
     if (v && Array.isArray(v.soft) && v.soft.length) head.push(`跨模型通道不可用(codex 作业 ${v.soft.join("、")})⇒ 改派一个 grill 只读子代理替补(派单写 \`--fp ${v.fp}\`),报告里写明是同模型替补`);
     if (vh && vh.web && !(v && v.status === "missing")) head.push("改了闸引擎文件,外部先例还没查(WebSearch / WebFetch;它绑不了指纹,只提示、不进关账)");

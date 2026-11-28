@@ -5161,6 +5161,16 @@ function selfTest() {
               [before, readLedger(tmpL2).rows.length, f.filter((x) => x.id === "P").map((x) => String(x.msg).split("\n")[0]).join(" | ")], [0, 2, ""]);
             const f2 = recordThenRun([PR], buildCtx(turnE, { reviewFacts: () => ({ ...facts(), rows: [] }) }), () => { throw new Error("台账坏了"); });
             hp("317:记账抛错 ⇒ 规则照跑、提示照出(缺格照说)", f2.some((x) => x.id === "P" && /红队猎手/.test(String(x.msg))), true);
+            // 批 317 文案:到场记录读不了 ⇒ P 提示首行先说读不了、这次判不了,出路是排除占用后重跑;判定不变(照算缺格)
+            const f3 = runRules([PR], buildCtx(turnE, { reviewFacts: () => ({ ...facts(), rows: [], ledgerError: "EBUSY" }) })).find((x) => x.id === "P");
+            const first3 = String(f3 && f3.msg).split("\n")[0];
+            hp("317 文案:到场记录读不了(EBUSY)⇒ P 首行先说读不了、这次判不了,出路排除占用后重跑 --clear;判定照旧是缺格",
+              [/^\*\*规则 P\(只提示\)\*\*:到场记录读不了\(EBUSY\),这次判不了/.test(first3), first3.includes("排除占用后重跑 `--clear`;读不了的问题不解决,派审也记不上"),
+                PR._p.reviewVerdict({ ...facts(), rows: [], ledgerError: "EBUSY" }).status], [true, true, "missing"]);
+            const f4 = runRules([PR], buildCtx(turnE, { reviewFacts: () => ({ ...facts(), rows: [] }) })).find((x) => x.id === "P");
+            hp("317 文案对照:读得到、只是缺 ⇒ 首行照旧说缺哪几格", /^\*\*规则 P\(只提示\)\*\*:改了闸引擎文件,现值指纹 \w+ 上还缺 红队猎手、误拦猎手/.test(String(f4 && f4.msg)), true);
+            const KR = RULES.find((r) => r.id === "K");
+            hp("317 文案:K 的拒清提示列拒因时含 review-missing", /review-missing/.test(KR.message(["本轮跑了 --clear,但结清被拒(拒清痕迹 2026-11-28T00:00:00Z)"], { batchGoal: { batch: "317" } })), true);
           } finally { try { fs.rmSync(path.dirname(path.dirname(tmpL2)), { recursive: true, force: true }); } catch { /* 无 */ } }
         }
         // 批 281:外来批判定(isForeignBatch)
