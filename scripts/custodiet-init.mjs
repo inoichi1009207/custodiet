@@ -605,8 +605,8 @@ if (replaced.length) process.stderr.write(`覆盖安装:替换了 ${replaced.len
 if (attention.length) process.stderr.write(`⚠ ${attention.length} 个文件目标里已有不同版本,未覆盖——看清单里的 sidecar/skipped,自己合并` +
   `${overwrite ? "(规矩文件与 agent 定义不受 --overwrite 影响)" : "(scripts/ 下的闸件可以加 --overwrite 直接替换)"}。\n`);
 process.stderr.write("未提交任何东西。下一步:在目标仓里跑 `node --no-warnings scripts/hook-stop-closure.mjs --self-test`。\n" +
-  "  ⚠ 已知(0.10.0 在临时仓里实测):自测里有几条用例读的是目标仓**真实的 git 历史**(I、G 各 1 条,「接缝」组至多 3 条)——\n" +
-  "    装闸件尚未提交时红 4 到 5 条(空仓 5 条);装闸提交之后剩 3 条,要等之后有一次**新增了文件**的提交才全绿\n" +
+  "  ⚠ 已知(0.17.1 在新建的临时仓里实测,数会随仓的 git 历史而变):自测里有几条用例读的是目标仓**真实的 git 历史**——\n" +
+  "    装闸件尚未提交时红 2 条、装闸提交之后剩 1 条(都在「接缝:255 真 git」组),再有一次**新增了文件**的提交就全绿\n" +
   "    (判据取的是「最近一次新增过文件的提交」,只改不增的提交不算)。\n" +
   "    没装解析依赖(npm --prefix scripts/gate-deps install)时,「写入三态」组另有 2 条红。\n" +
   "要用发车脚本 scripts/batch-run.mjs 的「只给一句话」:先在主检出根目录写 batch-triage.json 配 directCheck,\n" +
