@@ -577,7 +577,9 @@ const gitignore = { path: ".gitignore" };
   // 运行时台账 + 解析依赖的安装目录 + P 的会话基点目录(批 265 比赛用仓预演:原先只加 .claude/ 台账,
   //   `npm --prefix scripts/gate-deps install` 装出的 node_modules 与 .claude/.p-head/ 会被一起提交)
   const want = [...fs.readFileSync(path.join(SRC, ".gitignore"), "utf8").split(/\r?\n/)
-    .map((l) => l.trim()).filter((l) => l.startsWith(".claude/")), ".claude/.p-head/", ".claude/.gate-replay/", "scripts/gate-deps/node_modules/"]
+    .map((l) => l.trim()).filter((l) => l.startsWith(".claude/")), ".claude/.p-head/", ".claude/.gate-replay/", "scripts/gate-deps/node_modules/",
+    // 批 316:`batch-goal --clear` 在主检出留下的审查日志(源仓整个忽略 clipboard/,那一行不随包,这里单列)
+    "clipboard/codex/fp-audit-last.log"]
     .filter((l, i, a) => a.indexOf(l) === i);
   const p = path.join(T, ".gitignore");
   const cur = fs.existsSync(p) ? fs.readFileSync(p, "utf8") : "";
@@ -606,7 +608,9 @@ process.stderr.write("未提交任何东西。下一步:在目标仓里跑 `node
   "  ⚠ 已知(0.10.0 在临时仓里实测):自测里有几条用例读的是目标仓**真实的 git 历史**(I、G 各 1 条,「接缝」组至多 3 条)——\n" +
   "    装闸件尚未提交时红 4 到 5 条(空仓 5 条);装闸提交之后剩 3 条,要等之后有一次**新增了文件**的提交才全绿\n" +
   "    (判据取的是「最近一次新增过文件的提交」,只改不增的提交不算)。\n" +
-  "    没装解析依赖(npm --prefix scripts/gate-deps install)时,「写入三态」组另有 2 条红。\n");
+  "    没装解析依赖(npm --prefix scripts/gate-deps install)时,「写入三态」组另有 2 条红。\n" +
+  "要用发车脚本 scripts/batch-run.mjs 的「只给一句话」:先在主检出根目录写 batch-triage.json 配 directCheck,\n" +
+  "  最小示例 {\"directCheck\": \"npm test\"}(换成你仓的检查命令)。不配的话分流判 direct 时没有检查命令可用,只给一句话必被拒。\n");
 // 阻断档下,规矩文件留在旁件里 ⇒ 落在它上面的法条指针是死的,自检的「law 锚点」把它们标 SIDE 并计失败——
 //   这类红不随提交转绿(codex 304-sync-review-r1 第 3 条;本机复现:目标仓自带 AGENTS.md 时 5 条持续红)。这里把条件和出路报出来,不改判据。
 const lawSidecars = [];
@@ -695,7 +699,7 @@ function selfTest() {
     const r = spawnSync(process.execPath, ["--no-warnings", self, "--target", d, ...extra], { encoding: "utf8", windowsHide: true, timeout: 180000, env });
     let j = null;
     try { j = JSON.parse(String(r.stdout).trim().split("\n").at(-1)); } catch { /* 末行不是 JSON ⇒ j=null,断言自然红 */ }
-    return { code: r.status, j };
+    return { code: r.status, j, err: String(r.stderr) };
   };
   const read = (d, rel) => { try { return fs.readFileSync(path.join(d, rel), "utf8"); } catch { return null; } };
   const src = (rel) => fs.readFileSync(path.join(SRC, rel), "utf8");
@@ -712,6 +716,22 @@ function selfTest() {
     t("普通安装(空仓):安装清单逐条就是这些路径", Object.keys(JSON.parse(read(a, ".claude/custodiet-manifest.json") || "{}").files || {}).sort(), [...engineInList].sort());
     t("普通安装:没要覆盖 ⇒ overwrite.requested=false、replaced 空", r1.j?.overwrite, { requested: false, replaced: [] });
     t("普通安装:装进去的内容与源逐字节相同(抽两件)", [read(a, ENG) === src(ENG), read(a, "docs/gate/AGENTS.md") === src("docs/gate/AGENTS.md")], [true, true]);
+    // ── 批 316:.gitignore 带上 --clear 留在主检出的审查日志;末尾提示讲 batch-triage.json 的 directCheck ──
+    const FP_LOG = "clipboard/codex/fp-audit-last.log";
+    const lineCount = (d, l) => (read(d, ".gitignore") || "").split(/\r?\n/).filter((x) => x.trim() === l).length;
+    t("316 安装:目标仓 .gitignore 含 clipboard/codex/fp-audit-last.log 一行", lineCount(a, FP_LOG), 1);
+    t("316 安装:末尾提示讲发车脚本要先在主检出根目录配 batch-triage.json 的 directCheck",
+      [/scripts\/batch-run\.mjs[^\n]*batch-triage\.json[^\n]*directCheck/.test(r1.err), /\{"directCheck": "[^"]+"\}/.test(r1.err)], [true, true]);
+    {
+      // 旧版装过的仓:.gitignore 里只有旧清单、没这一行 ⇒ 重装(--overwrite)补上一行;再装一次不重复追加
+      const d = mk("316-old-gitignore", { ".gitignore": "# custodiet 收尾闸的运行时台账(按机器演化,不入仓)\n.claude/.batch-goal.json\n" });
+      commit(d, "seed");
+      const ra = run(d, "--overwrite");
+      const rb = run(d, "--overwrite");
+      t("316 重装:旧 .gitignore 缺这一行 ⇒ 追加补上;再装一次 unchanged、只有一行",
+        [ra.code, ra.j?.gitignore?.status, (ra.j?.gitignore?.added || []).includes(FP_LOG), rb.j?.gitignore?.status, lineCount(d, FP_LOG), lineCount(d, ".claude/.batch-goal.json")],
+        [0, "appended", true, "unchanged", 1, 1]);
+    }
     // ── 批 314:清单记装入前 / 装入后的闸指纹(规则 P 的原样装入只认它们)──
     {
       // 提交用的 git 不加 -c core.autocrlf:要与安装器取指纹时同一份配置(本机 / 仓的真实配置),「装入后 == 提交后 HEAD」才有意义
