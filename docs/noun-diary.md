@@ -9,3 +9,5 @@
 | 日期 | 名词 | 一句话(够下次自己搜的程度) | 深入 | 遇见场景 |
 |---|---|---|---|---|
 | 2026-09-05 | ADR | Architecture Decision Record:一页一决策的轻量记录,记「当时为什么这么选」而不是记结论 | — | 示例行 |
+| 2026-11-28 | 内容指纹 | 闸引擎文件的 git blob 号按路径排序后整体哈希、取 16 位十六进制;内容相同就是同一个值,不管提没提交、换行设置如何。`node --no-warnings scripts/lib/gate-review.mjs --gate-fp` 打印 `GATE_FP=<指纹>` | `scripts/lib/gate-review.mjs` 头注;CHANGELOG 0.17.0 | 0.17.0 规则 P 的证据改绑指纹 |
+| 2026-11-28 | 到场记录 | 猎手回件到达时由收尾钩子往主检出 `.claude/.review-ledger.jsonl` 记的一行,带派单里 `--fp` 写的指纹;关账时规则 P 拿它和现值指纹比(跨模型那一格比的是 `codex-run` 作业记录里的指纹) | `scripts/lib/gate-review.mjs` 头注;CHANGELOG 0.17.0 | 0.17.0 规则 P 的拒绝挪进关账 |

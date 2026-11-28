@@ -109,7 +109,7 @@ node --no-warnings scripts/batch-triage.mjs --self-test
    1. 并回:主 checkout 还在基分支上 ⇒ `git merge --ff-only batch-run/<批号>`。基分支前进过、不能快进 ⇒ 在工作树里 `git rebase <基分支>` 一次,冲突就 `git rebase --abort` 并停;成功就重跑验收的第 1、2 项,过了再快进。主树有本地改动导致 git 拒绝快进 ⇒ 停(脚本不 stash、不 reset、不 checkout 主树的东西)。
    2. 推送(给了 `--push` 且没给 `--no-merge`):仓名在私仓名单里才推,推完 `git ls-remote` 回读,要等于本地基分支。
    3. 欠账探针:这次真的推了、主 checkout 又有 `scripts/verify-prod.mjs` 时,跑 `--debt-only`,没过就停。
-   4. 结清:在工作树里 `batch-goal --clear --verdict "N=达成" …`。被拒(`BATCH-GOAL-CLEAR-REFUSED`)时看拒因:执行会话自己补得上的(检查没过、有没提交的改动、登记的决定或成果缺记录、名下还有开着的义务)当成一次验收不过,还有轮次就回修,没有就停;其余拒因(判不了工作树或义务、检查被改过、批身份或义务账对不上、配置在批内改坏)直接停,不回修。
+   4. 结清:在工作树里 `batch-goal --clear --verdict "N=达成" …`。被拒(`BATCH-GOAL-CLEAR-REFUSED`)时看拒因:执行会话自己补得上的(检查没过、有没提交的改动、登记的决定或成果缺记录、名下还有开着的义务、`review-missing`(改了闸引擎文件而三方没在现值指纹上审齐))当成一次验收不过,还有轮次就回修,没有就停;其余拒因(判不了工作树或义务、检查被改过、批身份或义务账对不上、配置在批内改坏)直接停,不回修。
    5. 清理:并回过的,先删工作树里的运行时残留(见「已知限制」),`git worktree remove`(不带 `--force`)再 `git branch -d`。失败只记一行。
 
 ## 看守
