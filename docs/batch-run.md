@@ -18,7 +18,7 @@ node --no-warnings scripts/batch-run.mjs
   [--finish-line "<终点线>"]
   [--max-turns N] [--max-budget-usd M] [--cap-usd T] [--deadline-min D]
   [--model <名>] [--judge-model <名>] [--no-merge] [--push <远端名>] [--handoff-out <路径>]
-  [--same-error-limit N]
+  [--same-error-limit N] [--setting-sources <user,project,local 的逗号组合>]
 
 node --no-warnings scripts/batch-run.mjs --status [<批号>]
 node --no-warnings scripts/batch-run.mjs --self-test
@@ -38,6 +38,9 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 - 上限的缺省值:`--max-turns 80`、`--max-budget-usd 8`(每次拉起)、`--cap-usd 20`(整批累计,含回修和方向复核)、`--deadline-min 90`(整批墙钟)。
 - `--judge-model` 缺省 `opus`;`--model` 不给就不传,用 claude 的缺省模型。
 - `--same-error-limit N`:看守的阈值,非负整数,缺省 3;`0` 关掉看守。见下面「看守」一节。
+- `--setting-sources <组合>`(0.17.1):执行会话加载哪几层设置,原样透传给 `claude --setting-sources`。取值是 `user`、`project`、`local` 用逗号连起来(比如 `project,local`);只做形状校验,写错就按用法错误拒绝发车(`usage`)。只给执行和回修的拉起,方向复核那次不给。缺省取 `batch-triage.json` 的 `executorSettingSources`,命令行优先;两处都没给就不传,和以前一样。
+  - 干什么用:用户级配置里有钩子会改写工具入参时(本机实测:一个插件钩子把每条前台 Bash / PowerShell 调用的 `timeout` 压到不超过 10000),auto 模式的权限分类器会拒掉改写后的调用,执行会话被反复拒(见「已知限制」)。给 `project,local`,执行会话就不加载用户级的钩子与插件。
+  - 代价:用户级的规矩文件(`~/.claude/CLAUDE.md` 一类)、插件、技能在执行会话里也都不加载了。执行会话只按项目里的规矩和发车脚本的提示词干活。
 - `--no-merge`:关账但不并回基分支,工作树和分支都留着。
 - `--push <远端>`:并回之后推基分支。只有远端地址的仓名在 `gate-install.json` 的 `privateRepos` 名单里才推;不在名单里就不推,结果里记一行「未推送」,照常关账。
 - 要在仓的主 checkout 根目录发车,HEAD 要在一个分支上(这个分支就是基分支)。
@@ -57,6 +60,8 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 1. **规则**。指令里出现红线一类的词 ⇒ `plan`,不调模型。内置的规则(每条有名字,中文按子串比,英文按整词、不分大小写):`server`(服务器)、`online`(线上)、`production`(生产环境、生产库、production、prod)、`deploy`(部署、上线、deploy)、`publish`(发布、发版、发包、publish、release)、`public`(公开、对外可见、make … public、public repo)、`irreversible`(不可逆、删库、删除仓库、delete the repo)、`force-push`(强推、强制推送、force-push、push --force)、`drop`(删表、清库、drop table、truncate table)、`credential`(凭据、凭证、密钥、口令、credential、secret、API key)、`payment`(付款、支付、扣款、转账、退款、payment、billing、refund)。词表宁窄勿宽:「public method」「drag and drop」「release notes」「发布说明」「生产力」都不命中。
 2. **便宜模型**。规则没命中才调:`claude -p --model <名> --max-turns 1 --output-format json --tools "" --no-session-persistence --strict-mcp-config`,提示词走 stdin,工作目录是系统临时目录下新建的空目录(项目的钩子和规矩文件不会加载进来),60 秒没答完就杀掉。提示词里只有那句指令和三条路线的定义,要求只回两行:第一行是三个词之一,第二行是一句理由;并告诉它拿不准时选 `criteria`。解析是宽容的:大小写、多余空白、包了代码块、Markdown 强调、「路线:」一类前缀、判词和理由写在同一行,都认。
 
+**判成 `criteria` 时再问两次**(0.17.1):模型第一次读出的判词是 `criteria` 时,用同一个模型、同一句话串行再问两次,三票取多数:有任何一票 `plan` ⇒ `plan`;再问的两票都是 `direct` ⇒ `direct`;其余 ⇒ `criteria`。再问的那次读不出判词,就当它投了 `criteria`。第一次是 `plan`、`direct`,或者第一次就读不出(`fallback`),都只问一次。判词对象多两个键:`votes`(三票,如 `["criteria","direct","direct"]`)和 `voteDetail`(每次的路线、来源、理由、花费、耗时);`costUsd`、`ms` 是三次合计;`source` 仍是 `model`;`reason` 取与最终路线一致的第一张模型票的理由,后面附上票面。没有再问时这两个键不出现(单独调分流的结果行里为 `null`)。缘由:同一句小改动判 9 次有 1 次 `criteria`,只给一句话的发车因此被拒,人得多说一句(见「已知限制」)。
+
 **什么时候过哪一级**:
 
 - 给了 `--route` ⇒ 照它,`source` 记 `caller`,不筛规则、不调模型。
@@ -70,15 +75,16 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 **配置**:主 checkout 根目录的 `batch-triage.json`,和 `gate-install.json` 同目录,整份可缺:
 
 ```json
-{ "planPatterns": ["staging", "官网"], "model": "haiku", "directCheck": "npm test" }
+{ "planPatterns": ["staging", "官网"], "model": "haiku", "directCheck": "npm test", "executorSettingSources": "project,local" }
 ```
 
 - `planPatterns`:追加的词。纯 ASCII 的按整词、不分大小写比,含中文的按子串比。规则名记成 `config:<词>`。
 - `model`:分流用的模型。`--triage-model` 优先于它。
-- `directCheck`:「直接做」的缺省检查。命令字符串,或 `{ "cmd": "<命令>", "expect": "<子串>" }` / `{ "cmd": "<命令>", "expectRe": "<正则>" }`。
+- `directCheck`:「直接做」的缺省检查。命令字符串,或 `{ "cmd": "<命令>", "expect": "<子串>" }` / `{ "cmd": "<命令>", "expectRe": "<正则>" }`。只给一句话就发车,要靠它;没配的话判成 `direct` 也会被拒(`triage-no-default-check`)。
+- `executorSettingSources`(0.17.1):`--setting-sources` 的缺省值。两种写法都认:逗号分隔的字符串 `"project,local"`,或数组 `["project", "local"]`(数组按逗号拼起来再走同一个校验;元素不是字符串、不在三个词里、空数组都算写错)。分流脚本只原样转交,形状由发车脚本校验;写错了发车脚本在分流之前就按用法错误拒绝发车,拒绝那段话里写着出路(改好或删掉这个键,或在命令行带 `--setting-sources` 覆盖)。
 - 为什么不放进 `gate-install.json`:那份配置的读取器遇到没见过的键会整份判坏(防拼错键名静默关掉核对),而它属于闸引擎文件,本批不改。`batch-triage.json` 认不出的键只提示、不判坏;JSON 坏了按全缺省走、提示一行。
 
-**单独调分流**:`batch-triage.mjs --instruction "<一句话>"` 只判不发车。stdout 最后一行恒为 `BATCH_TRIAGE_RESULT=<JSON>`,键:`route`、`reason`、`source`(`rule` / `model` / `fallback` / `caller`)、`ruleHits`(命中的规则名)、`model`、`costUsd`、`ms`。出了判词(含兜底)退出 0,用法错误退出 2。`--no-model` 只过规则,没命中就是 `criteria` / `fallback`。
+**单独调分流**:`batch-triage.mjs --instruction "<一句话>"` 只判不发车。stdout 最后一行恒为 `BATCH_TRIAGE_RESULT=<JSON>`,键:`route`、`reason`、`source`(`rule` / `model` / `fallback` / `caller`)、`ruleHits`(命中的规则名)、`model`、`costUsd`、`ms`、`votes`、`voteDetail`(后两个只在判 `criteria` 再问过两次时有值,否则 `null`)。出了判词(含兜底)退出 0,用法错误退出 2。`--no-model` 只过规则,没命中就是 `criteria` / `fallback`。
 
 **落盘**:每出一次判词(单独调的和发车时判的都算)、每记一笔返工,往 `<主树>/.claude/.batch-run/triage.jsonl` 追加一行:时刻、来源(`via`)、批号、指令原文、判词各键。发车时的判词还记进运行状态文件、`runs.jsonl` 那一行和 `BATCH_RUN_RESULT`(键名 `triage`)。被分流拒绝的发车只留 `triage.jsonl` 那一行,不建工作树、不建分支、不写运行状态、不写 `runs.jsonl`。
 
@@ -86,6 +92,7 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 
 - 规则只认字面词。换个说法(「推到正式机上」「让所有人都能看到」)规则认不出,要靠模型;模型也判错时,`direct` 路线照样要过检查和上限,代价是检查和上限兜得住的那一部分。
 - 规则会误拦说到红线词、其实只动本地的话(「给部署文档改个错字」会命中 `deploy`)。出路是 `--route`。
+- 判 `criteria` 时三问取多数(0.17.1),给「碰凭据、但词表认不出的话」多了一条变成「直接做」的小路:比如「把数据库密码换成新的」,第一票判成要写完成标准、后两票判成直接做,就会发车(改前第一票是 `criteria` 就拒绝发车;第一票直接判 `direct` 的那条路改前就有)。词表有意没收「密码 / password」:收了会把登录、注册功能相关的日常本地改动(「密码强度校验改成至少 8 位」「fix password validation regex」)拒在发车之前。在意的仓在 `batch-triage.json` 的 `planPatterns` 里自己加,比如 `"planPatterns": ["密码", "password"]`。
 - `direct` 的缺省检查是整个仓共用的一条,证明不了「这句话真做完了」,只证明「没把仓弄坏」这一类事。要更强的检查就自己写 `--check`。
 - 模型的判词只是一个便宜模型读一句话的印象;没有拿真实指令量过准确率,`--stats` 的返工数是将来校准的唯一读数。
 
@@ -94,8 +101,9 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 1. **发车前检查**。任何一条不过就退出 2,什么都不留:当前目录是主 checkout 的根(不是 linked worktree);HEAD 在分支上;批号只含字母、数字、`_`、`.`、`-`;找得到 Git Bash 和 claude;工作树目录、分支、这个批号的运行状态都还不存在;没有别的发车在跑。最后一步是分流(见「分流」一节),它定下路线,也定下最终的条件和检查(至少一条检查)。
 2. **建工作树**。`git worktree add <主树>/.claude/worktrees/batch-<批号> -b batch-run/<批号>`,从当前 HEAD 起。收尾闸只认 `.claude/worktrees/` 下的工作树批状态,所以位置是固定的。
 3. **开批**。先生成执行会话号,在工作树里调 `batch-goal --arm`,带上指令、终点线、整批花费上限、截止时间和全部条件。子进程的 `CLAUDE_CODE_SESSION_ID` 设成执行会话号,批状态的武装者因此是执行会话。发车方自己的会话号(本进程环境里原有的那个)记成指令所在的会话。
-4. **拉起执行会话**。`claude -p --output-format stream-json --verbose --permission-mode auto --max-turns N --max-budget-usd <本次上限> --session-id <会话号>`,工作目录是工作树,提示词走 stdin。提示词写着用户原话、逐条条件和检查命令、终点线、约束(只做本批范围内的事;不放宽条件;不开批、不结清、不推送、不合并、不切分支)和收尾要求(全部提交、登记成果与决定、最后一条消息逐条写 `条件N:达成` / `条件N:未达成:<理由>` / `条件N:不适用:<理由>`)。不用 `--dangerously-skip-permissions`,无人值守时的围栏是 auto 模式的权限分类器。
+4. **拉起执行会话**。`claude -p --output-format stream-json --verbose --permission-mode auto --max-turns N --max-budget-usd <本次上限> --session-id <会话号>`(给了 `--setting-sources` 或配了 `executorSettingSources` 时另带 `--setting-sources <值>`),工作目录是工作树,提示词走 stdin。提示词写着用户原话、逐条条件和检查命令、终点线、约束(只做本批范围内的事;不放宽条件;不开批、不结清、不推送、不合并、不切分支;工具调用被拒、而拒绝的话里给出了钩子改写后的入参时,下一条原样照那份入参重发一次,别自己另改参数,再被拒就换个办法并在收尾里写明被拒的是什么)和收尾要求(全部提交、登记成果与决定、最后一条消息逐条写 `条件N:达成` / `条件N:未达成:<理由>` / `条件N:不适用:<理由>`)。不用 `--dangerously-skip-permissions`,无人值守时的围栏是 auto 模式的权限分类器。
    执行会话跑着的时候,看守在读它的输出(见「看守」一节),命中就杀掉执行会话。
+   同一处还数「工具调用被权限检查拒掉」的事件(流式输出里 `type: "system"`、`subtype: "permission_denied"` 的那一行,带 `tool_name` 和拒绝文;拒绝文里写着 `a hook changed this call's input` / `The hook produced this input` 的,算「钩子改了入参」那一类)。每次拉起的记录里有一个 `denied`:`{ count, tools: { 工具名: 次数 }, hookRewrite }`。有拒绝时,下一轮的回修提示里多一段「上一轮有 N 次工具调用被权限检查拒掉」并附上面那条做法,交接的「卡在哪」里多一行(钩子改了入参时附 `--setting-sources project,local` 的出路),结果行的 `notes` 里多一句。**它只是信息**:验收、回修轮数、停不停都不看它。没有拒绝时这三处都不出现。
 5. **分类**。被看守停下的 ⇒ 空转,不看别的(进程是被杀的,退出码和 `result` 事件都不可信)。其余按最后一条 `result` 事件分:退出 0、`is_error` 假、`subtype` 是 `success` ⇒ 跑完了,去验收;`error_max_turns` / `error_max_budget_usd`,或到整批截止时间被杀 ⇒ 到上限;`is_error` 真而 `subtype` 是 `success`,文字像额度提示 ⇒ 等额度;同样形状但文字不像 ⇒ 失败;没有 `result` 事件或别的形状 ⇒ 判不了。除「跑完了」以外都停,不回修。
 6. **验收**。四项都看,收集齐了再判:
    1. 工作树干净:没有已跟踪文件的改动,也没有未跟踪、未忽略的新文件。只有运行时面不算:`.claude/` 下名字以点开头的那一层(批状态、批台账、义务账、各份台账、本脚本的运行目录)和 `.claude/worktrees/`。`.claude/agents/`、`.claude/commands/`、`.claude/settings.json` 这类版本化内容照算。
@@ -169,16 +177,16 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 ## 退出码与结果行
 
 - 0:已关账;10:停下了(交接已写);2:拒绝发车(什么都没起);1:内部错误(尽量也写交接)。
-- stdout 最后一行恒为 `BATCH_RUN_RESULT=<JSON>`。键:`batch`、`status`(`closed` / `stopped` / `refused` / `error`)、`reason`、`reasonCode`、`stage`、`rounds`(执行加回修的拉起次数,不含方向复核)、`acceptRounds`、`costUsd`、`sessionId`、`worktree`、`branch`、`handoff`、`ruler`(`--clear` 打出的主尺那一行)、`pushed`、`notes`、`triage`(分流的判词对象;发车前检查没走到分流就是 `null`)。拒绝发车时 `reasonCode` 是 `usage`(命令行写错)、`refused`(发车前检查不过)或分流的三种之一:`triage-plan`、`triage-need-criteria`、`triage-no-default-check`。发车的会话只读这一行就够。进度信息都写 stderr。
+- stdout 最后一行恒为 `BATCH_RUN_RESULT=<JSON>`。键:`batch`、`status`(`closed` / `stopped` / `refused` / `error`)、`reason`、`reasonCode`、`stage`、`rounds`(执行加回修的拉起次数,不含方向复核)、`acceptRounds`、`costUsd`、`sessionId`、`worktree`、`branch`、`handoff`、`ruler`(`--clear` 打出的主尺那一行)、`pushed`、`notes`、`triage`(分流的判词对象;发车前检查没走到分流就是 `null`)、`settingSources`(执行会话用的 `--setting-sources` 值;没给就是 `null`)。拒绝发车时 `reasonCode` 是 `usage`(命令行写错)、`refused`(发车前检查不过)或分流的三种之一:`triage-plan`、`triage-need-criteria`、`triage-no-default-check`。发车的会话只读这一行就够。进度信息都写 stderr。
 
 ## 落盘的文件
 
 都在 `<主树>/.claude/.batch-run/` 下(已加进 `.gitignore`):
 
-- `<批号>.json`:运行状态,原子写。记状态(`running` / `closed` / `stopped` / `error`)、本进程与当前子进程的进程号、会话号、工作树、分支、基分支与基点、上限(含看守阈值)、每次拉起的记录(每条带 `watch` 字段)。`status: running` 且进程号还活着,就是锁:同时只跑一个发车。
+- `<批号>.json`:运行状态,原子写。记状态(`running` / `closed` / `stopped` / `error`)、本进程与当前子进程的进程号、会话号、工作树、分支、基分支与基点、上限(含看守阈值)、`settingSources`、每次拉起的记录(每条带 `watch` 和 `denied` 字段)。`status: running` 且进程号还活着,就是锁:同时只跑一个发车。
 - `<批号>-r<k>.log`:第 k 次拉起的 stdout / stderr;`<批号>-judge.log`:方向复核。
 - `<批号>-handoff.md`:交接(`--handoff-out` 可改位置)。
-- `runs.jsonl`:每次运行结束追加一行:时刻、批号、状态、原因、每次拉起(分类、轮数、花费、耗时)、验收次数、方向复核结果、看守命中(`watch`,没命中为 `null`)、分流判词(`triage`)、累计花费(含分流那次)、模型、会话号、主尺、总耗时。
+- `runs.jsonl`:每次运行结束追加一行:时刻、批号、状态、原因、每次拉起(分类、轮数、花费、耗时、被权限检查拒掉的次数 `denied`)、验收次数、方向复核结果、看守命中(`watch`,没命中为 `null`)、分流判词(`triage`)、累计花费(含分流那次)、模型、`settingSources`、会话号、主尺、总耗时。
 - `triage.jsonl`:分流的账,每出一次判词、每记一笔返工一行(见「分流」一节)。
 
 `--status [<批号>]` 只读地打印这些。
@@ -192,16 +200,23 @@ node --no-warnings scripts/batch-triage.mjs --self-test
     - 单独调四次:一句规则词不在、但要清理旧数据并推到正式机的话 ⇒ 模型判 `plan`;加一个命令行选项并补测试 ⇒ `criteria`;改一个错别字 ⇒ `direct`;「发布到 npm」⇒ 规则 `publish` 命中、没调模型。模型那三次各 4.6–6.9 秒、0.0025 美元。
     - 只给一句话(在 README 末尾加一行)、不带 `--cond`,配置里放一条缺省检查 ⇒ 模型判 `direct`(4.7 秒,0.0025 美元),拿原话当条件跑到关账:拉起 3 次、121 秒、整批 0.0323 美元。回修两轮的原因是本机那个改写 Bash 入参的钩子让 auto 模式拒掉了 shell 调用(见下面一条),不是分流的问题。
     - `--route criteria` 带条件和检查 ⇒ 不调模型,跑到关账:拉起 2 次、49 秒、0.0136 美元。那一轮回修的原因没留下读数。
-  - 没真跑过的:三轮回修用尽、撞上限、撞额度、推送与欠账探针、外审作业——这些只有按剧本行事的假 claude 自测;也没在装了闸的仓里跑过(执行会话里收尾闸会怎么拦,没有读数)。
+  - 装了闸的临时仓(2026-11-28,claude 2.1.327,0.17.0 的闸装在一个小仓里,基分支 `main`,配了 `directCheck`):真跑 6 次,3 次关账、2 次停在方向复核判「该停」(`judge-stop`)、1 次分流就拒(`triage-need-criteria`)。执行会话里收尾闸跑了 7 次、阻断 0 次——挡路的不是闸。停下的两次都是 haiku、都是被权限分类器反复拒(见下面「用户级钩子改写入参」一条):每次 2 次拉起、0.21–0.24 美元、90 秒上下。同一句话换 sonnet 一次关账(0.25 美元、17 秒);临时在项目设置里关掉那个插件再用 haiku 跑,0 次拒绝、一次关账(0.0098 美元、19 秒)。
+  - 0.17.1 重跑(2026-11-29,同一个临时仓,换上本版的发车脚本与分流;haiku;只给一句话、分流判 `direct`;上限 `--max-turns 40 --max-budget-usd 1 --cap-usd 3 --deadline-min 20`):
+    - 带 `--setting-sources project,local` 跑 3 次(三句同样小的话):3 次都一次过并关账,每次拉起 1 次、被拒 0 次、整批 0.0101–0.0108 美元、30–35 秒。
+    - 不带这个选项再跑 1 次:被拒 4 次(都是 Bash,都属「钩子改了入参」),拉起 2 次后方向复核判「该停」(`judge-stop`),整批 0.2169 美元(方向复核约 0.19)、116 秒;交接「卡在哪」和 `notes` 里写明了被拒的次数与出路。逐条看被拒之后的下一条调用:第一次原样照钩子给的入参重发、过了;提交那一条先自己把 `timeout` 改成 60000 重发(正是提示词里那条约束说别做的)、又被拒,之后换去做别的,带着「未达成」收尾。0.17.0 那两次停下的,第一次拉起里被拒之后的下一条调用(共 6 条)没有一条是原样重发。所以提示词那条约束只起了一部分作用,单靠它 haiku 跑不到关账;`--setting-sources project,local` 在这台机器上够用。
+    - 四次的执行会话里收尾闸每次都跑了,日志里只见到「仍未结清」一类提示,没见到阻断。
+  - 没真跑过的:三轮回修用尽、撞上限、撞额度、推送与欠账探针、外审作业——这些只有按剧本行事的假 claude 自测。
 - 临时空仓里量不出主尺:主尺要在发车方会话所属项目的转录里找那句指令,发车方会话不属于这个仓时找不到,`ruler` 会写「量不出」和原因,不影响关账。
-- 本机若有钩子在权限检查之后改写工具入参(实测时有一个会给 Bash 调用补 `timeout` 的钩子),auto 模式会拒掉那一次调用,执行会话重发才过。它只多耗轮数,不影响验收结论。2026-11-28 那次真跑里,执行会话连着被拒几次后不再重试、带着「未达成」收了尾,于是多耗了两轮回修,最后一轮 shell 恢复后才提交关账。
+- **用户级钩子改写入参**:用户级配置里若有钩子在权限检查之后改写工具入参(本机实测:一个插件钩子把每条前台 Bash / PowerShell 调用的 `timeout` 压到不超过 10000),auto 模式的权限分类器发现「审过之后入参被改了」就拒掉这次调用;拒绝文里给出改写后的入参,要求下一条原样照它重发一次、再被拒就别重试。sonnet 会照做(两次都过);haiku 不会:它改用别的工具绕,或者自己另写一个 `timeout` 值、于是又被改写、又被拒,最后带着「未达成」收尾,两轮回修照旧,方向复核判该停。出路按代价从低到高:提示词里已加「原样重发一次」那条约束(0.17.1);带 `--setting-sources project,local`(或在 `batch-triage.json` 配 `executorSettingSources`),执行会话就不加载用户级的钩子与插件——代价是用户级的规矩文件、插件、技能也不加载;或者关掉那个钩子、换 sonnet。发车脚本会数这类拒绝,写进回修提示、交接和 `notes`,但不因它改任何判定。0.17.1 的重跑读数见上面「真跑过的」一条:带 `project,local` 的 3 次全关账、0 次被拒;不带的 1 次仍停在 `judge-stop`。这个出路只在一台机器、一个钩子上量过;别的钩子若挂在项目设置里,`project,local` 挡不住它。
+- **分流对同一句话会判得不一样**:「在 README 末尾加一行,说明怎么跑测试(node test.mjs)」用 haiku 判了 9 次,8 次 `direct`、1 次 `criteria`;判成 `criteria` 又没带 `--cond` 时发车被拒,人得多说一句。现在的缓解是判 `criteria` 时再问两次取多数(见「分流」),按那 9 次的比例估,一句该判 `direct` 的话三问后仍落成 `criteria` 的机会很小,但不是零;代价是判 `criteria` 时分流的花费与耗时约是原来的三倍。真落成 `criteria` 时,出路仍写在拒绝那段话里(带 `--cond`、`--check` 和 `--route criteria` 重发)。三问的总耗时没有统一上限:每次问各有 60 秒的超时、超时后杀进程至多再等 30 秒,三次串行,最坏约 285 秒,而且不占整批截止时间(分流在发车前,整批的墙钟从建工作树才开始算)。
+- 「`--resume` 加 `--setting-sources`」这个组合(回修轮、以及交接里「怎么接着干」那一行)只有按剧本行事的假 claude 的自测作证;0.17.1 真跑带这个选项的三次都是一次过,没进过回修。
 - `--permission-mode auto` 在 auto 模式用不了的环境里会退回会先问的模式,无头会话里没人回答,动作会被拒;这时执行会话多半以失败或判不了收场,脚本会停下,不会误关账。
 - 花费怎么记:续接会话(`--resume`)时 CLI 报的 `total_cost_usd` 是这个会话的累计值,而 `--max-budget-usd` 按本次拉起单独比(2026-11-22 在 claude 2.1.327 上实测:同一会话续接四次,读数单调增;累计读数已超过上限值时续接照常跑完)。所以脚本对回修轮按「本次读数减上一次读数」记账。将来 CLI 要是改成按次报,读数比上一次小时脚本会整笔记;读数恰好一次比一次大就会少算,这时兜底的是每次拉起的 `--max-budget-usd`。花费上限本身是 CLI 每轮结束才比的估算,会超一点。
 - 「额度提示」的认法是一组词(`usage limit`、`quota`、`额度` 等),撞额度时的确切文字只实测过一次。认不出时按「失败」停,同样不回修。
 - 外审作业的判活只看作业台账的状态字段;worker 进程死了而台账还写着 `running` 时,脚本会一直等到整批截止再按判不了停。
 - `--clear` 在并回(和推送)之后才跑。它要是被拒、回修轮次又用完了,基分支上已经有这一批的提交,批却没结清;交接里会写明「已并回基分支」。
 - 关账后清理工作树前,脚本会删掉工作树里的运行时残留:运行时面里的未跟踪文件(范围同验收第 1 项:`.claude/` 下名字以点开头的那一层,如批状态、批台账,其中开批与结清两行已镜像到主树),和结清时后台盲审写的 `clipboard/codex/fp-audit-last.log`。`.claude/` 下的版本化内容不在其内。只有工作树里**全部**未提交项都属于这两类时才删;混着别的未跟踪文件或已跟踪改动,就一个都不删,`git worktree remove`(不带 `--force`)照旧会拒,工作树留着,只记一行。
-- 执行会话里的收尾闸照常生效。闸拦下会让会话多走几轮,算在轮数和花费上限里。
+- 执行会话里的收尾闸照常生效。闸拦下会让会话多走几轮,算在轮数和花费上限里。装了闸的临时仓里真跑时,收尾闸一次也没拦(读数见上面第一条)。`--setting-sources` 不含 `project` 时,项目设置里挂的收尾闸钩子也不加载——要闸在执行会话里照常生效,别把 `project` 去掉。
 - 登记的检查命令自己会往工作树里写文件时(没被忽略的输出、日志):验收是先看工作树、再跑检查,所以这些副产物不会让验收不过;但关账后工作树里留着未跟踪文件,`git worktree remove` 会拒,工作树留下,只记一行。检查命令最好不落盘,或把输出写到被忽略的位置。
 - 看守可能误停的一种情形:执行会话原样重试同一条命令等某样东西就绪(等服务起来、重试一次瞬时的网络失败),入参和错误文字都一字不差,连着到第 3 次就会被停。回放过的 15 份真实日志里这种原样重试一次都没出现过;真遇到了,用 `--same-error-limit` 调高或关掉。
 - 看守认不出的空转(漏放,由轮数、花费、截止时间三条到线兜底):
