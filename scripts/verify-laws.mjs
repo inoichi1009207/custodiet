@@ -119,7 +119,9 @@ export const problemKey = (p) => String(p).replace(/\(\d+B\)/g, "(nB)").replace(
  * overrides(批 301,J 跑在结果文件上):{ "AGENTS.md" | "docs/gate/AGENTS.md" | "docs/laws/<x>.md": 正文 } —— 按给的正文当作盘上内容核
  * (写前钩子用来核「改完以后的整份文件」);不传时行为不变。
  */
-export function checkLaws(root, overrides = {}) {
+export function checkLaws(root, overrides = {}, io = {}) {
+  // 批 317:io.stat 只给自测注入(让「带后缀的原样写法 stat 成功」必然发生);不传时就是 fs.statSync
+  const stat = io && typeof io.stat === "function" ? io.stat : fs.statSync;
   const problems = [];
   const texts = {};
   const ov = overrides && typeof overrides === "object" ? overrides : {};
@@ -149,8 +151,14 @@ export function checkLaws(root, overrides = {}) {
       let st = null, used = null;
       // 批 301:被引用的路径若在 overrides 里(规矩文件互相引用、带行号锚),按覆盖正文取大小与行数
       const ovSt = (p) => (typeof ov[p] === "string" ? { isFile: () => true, size: Buffer.byteLength(ov[p]) } : null);
-      if (raw !== ref) { st = ovSt(raw); if (st) used = raw; else { try { st = fs.statSync(path.join(root, raw)); used = raw; } catch { /* 再试剥后缀的 */ } } }
-      if (!st) { st = ovSt(probe); if (st) used = probe; else { try { st = fs.statSync(path.join(root, probe)); used = probe; } catch { /* 缺失走下面统一报 */ } } }
+      // 批 317:带行号锚(`:12` `:12-14` `:L12` `:12:5`)的先 stat 剥后缀的,在场就是目标、锚点照核;不在场才退回原样写法。
+      //   原样优先只留给 `#`(文件名自带 `#`,FB-27)——NTFS 上 `文件:1` 是备用数据流写法,对刚建出的零字节文件 stat 偶尔成功,
+      //   原样优先时锚点因此被跳过(r1⑤ 偶发红)。
+      const tryRaw = () => { st = ovSt(raw); if (st) used = raw; else { try { st = stat(path.join(root, raw)); used = raw; } catch { /* 再试别的写法 */ } } };
+      const lineFirst = !!anchor && anchor.kind === "line";
+      if (raw !== ref && !lineFirst) tryRaw();
+      if (!st) { st = ovSt(probe); if (st) used = probe; else { try { st = stat(path.join(root, probe)); used = probe; } catch { /* 缺失走下面统一报 */ } } }
+      if (!st && raw !== ref && lineFirst) tryRaw();
       // D196 ⑮ BP-17:原样路径 stat 成功时它就是目标文件,近空判据按原样路径判(不再拿剥过的 probe 判 `.md` 结尾)
       if (!st) {
         // 源头仓、且确实不在场 ⇒ 不报(见头注)。批 309:通配 / 占位写法(`docs/adr/*.md`、`docs/adr/<编号>-<题>.md`)按本工具
@@ -291,6 +299,17 @@ function selfTest() {
       && checkAnchor("docs/opaque.md", fileSt, { kind: "section", name: "x" }, boom) === null, "返回了失效原因"); }
   // 292-c-review-r1 ⑤:零字节文件行数按 0 算
   w("scripts/empty.mjs", ""); GA("`scripts/empty.mjs:1`"); t("r1⑤:零字节文件的 :1 ⇒ 拒(越界)", false);
+  // 批 317:NTFS 上 `文件:1` 是备用数据流写法,对刚建出的零字节文件 stat 偶尔成功(上面那条因此偶发红)。注入让「带后缀的原样写法
+  //   stat 成功」必然发生:剥掉后缀的文件在场 ⇒ 目标就是它,锚点照核、越界照拒;不在界外的照过
+  { const hit = (suffix) => (p) => (String(p).replace(/\\/g, "/").endsWith(suffix) ? { isFile: () => true, size: 4096 } : fs.statSync(p));
+    const r = checkLaws(tmp, {}, { stat: hit("scripts/empty.mjs:1") });
+    tm("317:带行号后缀的原样写法 stat 成功(注入)、剥后缀的文件在场 ⇒ 锚点照核,零字节文件的 :1 照拒", r.problems.some((p) => /锚点失效: scripts\/empty\.mjs:1/.test(p)), r.problems.join(" | ") || "放过了");
+    GA("`docs/prod-facts.md:12-14`");
+    const r2 = checkLaws(tmp, {}, { stat: hit("docs/prod-facts.md:12-14") });
+    tm("317:同一注入下界内的 :12-14 ⇒ 过(按剥后缀的文件核)", r2.ok, r2.problems.join(" | "));
+    GA("`docs/only-raw.md:3`");
+    const r3 = checkLaws(tmp, {}, { stat: hit("docs/only-raw.md:3") });
+    tm("317:剥后缀的文件不在场、原样写法在场(注入)⇒ 照旧认原样写法,不报缺失", r3.ok, r3.problems.join(" | ")); }
   fs.rmSync(path.join(tmp, "scripts"), { recursive: true }); fresh();
   GA("`docs/prod-facts.md:99`"); t("BP-13::行号 越界 ⇒ 拒(锚点失效)", false); fresh();
   GA("`docs/prod-facts.md:12-99`"); t("BP-13::行-行 尾越界 ⇒ 拒", false); fresh();

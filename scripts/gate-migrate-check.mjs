@@ -16,7 +16,7 @@ import path from "node:path";
 //   把 Q 从阻断改成提示,它照样显示「一致」(codex 060 §4.2 判出,采纳)。
 //   会比 block 的比对器一直躺在注册表里没被调用。
 import { validateRules, runRules } from "./lib/gate-registry.mjs";
-import { buildCtx, BATCH_GOAL_INPUT_KEYS } from "./lib/gate-ctx.mjs";
+import { buildCtx, BATCH_GOAL_INPUT_KEYS, BATCH_RUN_PROMPT_HEAD } from "./lib/gate-ctx.mjs";
 import { RULES, toolPresent } from "./lib/gate-rules.mjs";
 // ⚠️ 别删:DIVERGENCE_DIR.P 的成因谓词用。缺它 ⇒ 谓词 ReferenceError ⇒ 被 fail-closed 的
 //   catch 吞成「不放行」⇒ 42 条全报未指名——与四个 RULE_P 候选当年**同一个病**,
@@ -229,7 +229,7 @@ console.log("正反例:");
 //   第十八次:`justAdded`(批 285,D136②)——「同轮造件分两次提交」这一漏放形态原先在夹具层无机器证人(只能拿 tracked 近似);
 //     注入面与 tracked / preExisted 同形,值为仓根相对路径数组。只补夹具通道,不改任何判据。
 //   第十七次:`batchEverArmed`(批 265,K0 在「从没立过批的仓」不判;实时 hook 才注入,夹具不加写不出这一形)。
-const FIXTURE_KEYS = new Set(["name", "text", "commit", "write", "written", "bash", "ps", "read", "grep", "web", "agent", "mcp", "skill", "tracked", "justAdded", "preExisted", "batchGoal", "batchEverArmed", "prior", "user", "bgTasks", "debtFacts", "resolveRev", "hookCheckout", "at", "then", "expectBlock", "priorFar", "reviewFacts", "installNames", "bashBg", "repoCheckouts", "toolRegisterPresent"]);
+const FIXTURE_KEYS = new Set(["name", "text", "commit", "write", "written", "bash", "ps", "read", "grep", "web", "agent", "mcp", "skill", "tracked", "justAdded", "preExisted", "batchGoal", "batchEverArmed", "prior", "user", "userAs", "bgTasks", "debtFacts", "resolveRev", "hookCheckout", "at", "then", "expectBlock", "priorFar", "reviewFacts", "installNames", "bashBg", "repoCheckouts", "toolRegisterPresent"]);
 //   第二十一次:`reviewFacts`(批 313)——P 的判定事实(lib/gate-review.mjs gatherReviewFacts 的形状:current / accepted / lastBaseline / base /
 //     rows / jobs / vendored / since …),注入通道,不进 entries;这里包成惰性函数交 ctx.reviewFacts。同批删去 P 专用的 pLedger / headFacts /
 //     diffFacts / gateTouched / codexJobs 五个键(P 不再读它们;再写会被键名校验拦下)。
@@ -318,8 +318,18 @@ const mkEntries = (c) => {
   if (c.mcp) blocks.push({ type: "tool_use", name: String(c.mcp), input: { prompt: "x" } });
   // `user` = 本轮用户消息文本(2026-08-31 加,ND 项要判「用户问了什么」)。
   //   第八次同族:夹具支持面不足会让规则「测不出来」,而它长得像规则写错了(见上方预言句)。
+  // `userAs`(批 317,ND 的来源判据):`user` 那一行按哪种来源造——不写 = 没有来源标记的老形态(旧夹具逐字不变);
+  //   "typed" = 交互会话里人打的字(origin human、promptSource typed);
+  //   "sdk" = 带无头标记、没有发车脚本抬头(经 SDK 桥接和模型对话的人,或别人自己写的无头脚本;本机转录形:没有 origin,promptSource / turnOrigin 为 sdk);
+  //   "launcher" = 带无头标记、正文以发车脚本的固定抬头 BATCH_RUN_PROMPT_HEAD 开头(夹具替你在 user 前面加那一行)。
+  if ("userAs" in c && !["typed", "sdk", "launcher"].includes(c.userAs)) throw new Error(`夹具 userAs 取值不认识:${JSON.stringify(c.userAs)}(typed / sdk / launcher)`);
+  if ("userAs" in c && !c.user) throw new Error("夹具 userAs 要和 user 一起写");
+  const SRC = { typed: { origin: { kind: "human" }, promptSource: "typed", turnOrigin: "human", entrypoint: "cli" },
+    sdk: { promptSource: "sdk", turnOrigin: "sdk", entrypoint: "sdk-cli" } };
+  SRC.launcher = SRC.sdk;
   const pre = c.user
-    ? [{ type: "user", message: { role: "user", content: [{ type: "text", text: String(c.user) }] } }]
+    ? [{ type: "user", ...(c.userAs ? SRC[c.userAs] : {}), message: { role: "user", content: [{ type: "text",
+      text: c.userAs === "launcher" ? `${BATCH_RUN_PROMPT_HEAD}\n${String(c.user)}` : String(c.user) }] } }]
     : [];
   // `at`:本轮条目的转录时间戳(D107)。不给则不写该字段——gate-ctx 解析不出 ⇒ `at` 为 null,
   //   与旧夹具行为一字不差(本轮动作恒在凭证池内),故加这条键不改任何既有用例的判定。

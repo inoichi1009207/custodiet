@@ -24,6 +24,15 @@
 // CEILING: 结构化只能消灭「把别人说的话当成我做的事」这一类;
 //   判据本身写得对不对,仍要靠正反例、变异测试与外部审计。CALIBRATED=false。
 
+/** 批 317:发车脚本(scripts/batch-run.mjs)拼的提示词的固定抬头——执行提示与回修提示的第一行逐字是它(batch-run 从这里 import)。 */
+export const BATCH_RUN_PROMPT_HEAD = "〔batch-run 发车脚本拼的提示词〕";
+/** 批 317:时间线 ask 项上的两个结构事实(只在为真时才带键,其余 ask 项形状不变):
+ *  `sdk` = 转录条目带无头来源标记(promptSource / turnOrigin 为 "sdk";字段读不到 ⇒ 不带);
+ *  `head` = 正文以 BATCH_RUN_PROMPT_HEAD 开头。两者同时为真 = 发车脚本拼的提示词(ND 不当人问)。 */
+const askMarks = (e, raw) => ({
+  ...(e && (e.promptSource === "sdk" || e.turnOrigin === "sdk") ? { sdk: true } : {}),
+  ...(String(raw || "").replace(/^\s+/, "").startsWith(BATCH_RUN_PROMPT_HEAD) ? { head: true } : {}),
+});
 
 /** 扫描输入的硬上限。理由:实测 600KB 输入使某条正则跑 43 秒,超过 hook 的 30s 超时,
  *  而**被超时杀死的 hook 不阻断** ⇒ 全部检查静默跳过。宁可截断也不能静默失效。 */
@@ -179,7 +188,7 @@ export function buildCtx(entries, extra = {}) {
    *  2026-10-11 P 删 cd 失败推断(同调用 cd 一律生效,理由见 RULE_P.commitOutsideRoot 头注),二者无消费者,随之删除。
    *  更早的 `cwdReset`(回置声明)随 P 删跨调用跟踪删除。) */
   const actions = [];
-  /** **本用户轮的时间线**(按转录顺序):`{k:"ask", v}` 用户亲口的话(开口行 / 排队消息)、`{k:"say", v}` 助理说的话、
+  /** **本用户轮的时间线**(按转录顺序):`{k:"ask", v, sdk?, head?}` 用户亲口的话(开口行 / 排队消息;sdk / head 见 askMarks,批 317)、`{k:"say", v}` 助理说的话、
    *  `{k:"write", v}` Write/Edit 面的写目标、`{k:"bash", v, d}` Bash/PowerShell 命令(`d` 方言 "bash"/"ps",a811daae BP-6)。被拦链上窗口前的那段(见下方补收)接在前头。
    *  立它的理由(红队 a2155edb BP-1/4/5):ND 的出路要「晚于最近一次**名词提问**」才算——旧实现窗口内的写入不分先后、
    *  窗口前只带写入不带声明、任何排队消息都当提问切。「哪句算提问」由规则自己判(句式是规则的事),这里只给顺序。 */
@@ -258,7 +267,7 @@ export function buildCtx(entries, extra = {}) {
         if (b?.type === "text" && (fromHuman || !HARNESS.test(b.text || ""))) said += (b.text || "") + "\n";
       }
       userText += said;
-      if (said.trim()) turnLog.push({ k: "ask", v: cleanUser(said) });
+      if (said.trim()) turnLog.push({ k: "ask", v: cleanUser(said), ...askMarks(e, said) });
       continue;
     }
     if (e?.type !== "assistant") continue;
@@ -493,7 +502,7 @@ export function buildCtx(entries, extra = {}) {
         const c = e.message?.content;
         const q = typeof c === "string" ? c + "\n" : Array.isArray(c) ? c.filter((b) => b?.type === "text").map((b) => (b.text || "") + "\n").join("") : "";
         qs.unshift(q);
-        if (q.trim()) prior.push({ k: "ask", v: cleanUser(q) });
+        if (q.trim()) prior.push({ k: "ask", v: cleanUser(q), ...askMarks(e, q) });
         hitBoundary = true;
         break;
       }
@@ -924,6 +933,13 @@ export function selfTest() {
       buildCtx([A([txt("答")])], { priorEntries: [H("先做甲"), { type: "attachment", attachment: { type: "queued_command", prompt: [{ type: "text", text: "winget是什么?" }], origin: { kind: "human" } } }] }).userText.includes("winget"), true);
     chk("上一条用户行之前的排队消息不补",
       buildCtx([A([txt("答")])], { priorEntries: [Q("旧问 X 是什么"), H("新话"), A([txt("在做")])] }).userText.includes("旧问"), false);
+    // 批 317:ask 项的两个结构事实——无头标记(promptSource / turnOrigin 为 sdk)与发车抬头;只在为真时带键
+    chk("317:时间线 ask 项带无头标记 / 发车抬头(打字 / 排队 / 无头无抬头 / 无头带抬头 / 打字带抬头 / 老形态)",
+      buildCtx([{ type: "user", origin: { kind: "human" }, promptSource: "typed", message: { content: "甲" } }, Q("乙"),
+        { type: "user", promptSource: "sdk", turnOrigin: "sdk", entrypoint: "sdk-cli", message: { content: "丙" } },
+        { type: "user", promptSource: "sdk", turnOrigin: "sdk", message: { content: `${BATCH_RUN_PROMPT_HEAD}\n丁` } },
+        { type: "user", origin: { kind: "human" }, promptSource: "typed", message: { content: `${BATCH_RUN_PROMPT_HEAD}\n戊` } }, { type: "user", message: { content: "己" } }])
+        .turnLog.filter((x) => x.k === "ask").map((x) => `${x.sdk ? "S" : "-"}${x.head ? "H" : "-"}`).join(","), "--,--,S-,SH,-H,--");
   }
 
   // ── 跨轮窗口:核心是**它没有把污染放回来** ────────────────────────────────

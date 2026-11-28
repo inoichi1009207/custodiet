@@ -11,7 +11,7 @@ import { ENGINE_REL as GR_ENGINE_REL, ENGINE_PATHSPECS as GR_ENGINE_PATHSPECS, c
 //   于是「读到一个含 `git commit` 的文档就判已提交」这种旧行为**在新架构里写不出来**。
 //   这不是迁移失误,正是重写的目的——见 gate-ctx.mjs 头注与 grill:security 的实测。
 
-import { quoteUntrusted, gitArgs, isCommitSeg } from "./gate-ctx.mjs";
+import { quoteUntrusted, gitArgs, isCommitSeg, BATCH_RUN_PROMPT_HEAD } from "./gate-ctx.mjs";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 
@@ -1324,7 +1324,7 @@ const RULE_K = {
     return `批 ${g.batch || "?"}:${hits[0]}。\n` +
       `      出路:看这次 batch-goal --clear 的输出找拒因(可执行判据未过 / 有未提交的已跟踪改动 / 判不了工作树 / ` +
       `adr-missing 登记的决定还没有 ADR / diary-missing 登记的成果在产品日记里没有本批行 / ` +
-      `obligation-unknown 判不了决定或成果的核对),` +
+      `obligation-unknown 判不了决定或成果的核对 / review-missing 改了闸引擎文件而三方没在现值指纹上审齐),` +
       `修好后重跑 --clear;登记错了的决定或成果用 batch-goal --withdraw <编号> --reason "<理由>" 撤回;` +
       `真要放弃本批,明说并留痕;要停下问用户,标 ⏸ 并写明停工类别。`;
   },
@@ -3255,6 +3255,9 @@ const RULE_P = {
       else missing.push("cross");
       return { status: missing.length ? "missing" : "ok", fp, changed, anchorFp, missing, soft, cross, jobs: cx.seen.slice(0, 5), notes };
     },
+    /** 批 317:到场记录读不了时那句话(收尾钩子 P 提示的首行、batch-goal 关账拒绝的首行同用)。只是文案:判定不变(读不了 ⇒ 缺格照算)。 */
+    //   批 317 r1:措辞对各种错误码(EBUSY / EACCES / EPERM / EISDIR …)都成立;关账拒绝那边自己在后面接「再重跑 --clear」。
+    ledgerUnreadable(err) { return `到场记录读不了(${err}),这次判不了缺不缺审——先让它读得出来(被占用就稍等;权限或路径不对就修掉)`; },
     CELL_NAME: { bypass: "红队猎手 `_gate-bypass-hunter`", falseblock: "误拦猎手 `_gate-false-block-hunter`", cross: "跨模型(codex)", crossSub: "跨模型替补(grill)" },
     /** 每一缺格怎么补(提示与拒绝同用)。o.base = 本批开批基点(给误拦猎手的 --base 一个现成的值)。 */
     cellFix(c, v, o = {}) {
@@ -3298,14 +3301,15 @@ const RULE_P = {
       let facts = null; try { facts = ctx.reviewFacts(); } catch { facts = null; }
       const v = H.reviewVerdict(facts);
       const web = (v.status === "missing" || v.status === "ok") && !H.webSeen(ctx);
-      if (v.status === "missing" || (Array.isArray(v.soft) && v.soft.length) || web) hits.push({ kind: "verdict", v, web });
+      if (v.status === "missing" || (Array.isArray(v.soft) && v.soft.length) || web) hits.push({ kind: "verdict", v, web, ledgerError: (facts && facts.ledgerError) || null });
     }
     return hits;
   },
   // 提示去重按结构化身份(批 285 D184):判定那条按「基线 + 缺哪几格 + 软项 + 外部先例」认,同一状态只提示一次——改一个字指纹就变,
   //   按指纹认会让改闸的每一轮都再提示一遍;派单那条按调用认。
   noticeKey: (hits) => hits.map((h) => (h.kind === "verdict"
-    ? `v:${h.v.anchorFp || "-"}:${(h.v.missing || []).join(",")}:${(h.v.soft || []).length ? "soft" : ""}:${h.web ? "web" : ""}`
+    // 批 317(红队 BP-2):末位 = 到场记录读不读得出——两种情形首行不同,键也要不同,否则先说过「读不了」后「还缺哪几格」被压住
+    ? `v:${h.v.anchorFp || "-"}:${(h.v.missing || []).join(",")}:${(h.v.soft || []).length ? "soft" : ""}:${h.web ? "web" : ""}:${h.ledgerError ? "unread" : ""}`
     : `d:${h.key}`)).join("|"),
 
   message: (hits, ctx) => {
@@ -3315,7 +3319,9 @@ const RULE_P = {
     // 首行要自足:收尾钩子给模型的只有每条命中的首行(brief),后面几行只进 stderr / 日志。
     const SHORT = { bypass: "红队猎手", falseblock: "误拦猎手", cross: "跨模型", crossSub: "grill 替补" };
     const head = [];
-    if (v && v.status === "missing") head.push(`改了闸引擎文件,现值指纹 ${v.fp} 上还缺 ${(v.missing || []).map((c) => SHORT[c] || c).join("、")}——` +
+    // 批 317:到场记录读不了 ⇒ 首行先说读不了、这次判不了(教人派审在这时没用:派了也记不上)
+    if (v && v.status === "missing" && vh.ledgerError) head.push(H.ledgerUnreadable(vh.ledgerError));
+    else if (v && v.status === "missing") head.push(`改了闸引擎文件,现值指纹 ${v.fp} 上还缺 ${(v.missing || []).map((c) => SHORT[c] || c).join("、")}——` +
       `两只猎手的派单写 \`--fp ${v.fp}\`(误拦猎手另写一个 \`--base <改动前的提交>\`),跨模型用 codex-run(作业记录自动带指纹);缺着关账,\`batch-goal --clear\` 会以 review-missing 拒`);
     if (v && Array.isArray(v.soft) && v.soft.length) head.push(`跨模型通道不可用(codex 作业 ${v.soft.join("、")})⇒ 改派一个 grill 只读子代理替补(派单写 \`--fp ${v.fp}\`),报告里写明是同模型替补`);
     if (vh && vh.web && !(v && v.status === "missing")) head.push("改了闸引擎文件,外部先例还没查(WebSearch / WebFetch;它绑不了指纹,只提示、不进关账)");
@@ -4794,17 +4800,26 @@ const RULE_ND = {
     const mask = V.noMask ? (s) => String(s || "") : (s) => maskQuoted(String(s || ""));
     const m = mask(ctx.userText).match(Q);
     if (!m) return [];
+    // 批 317:只豁免发车脚本(batch-run)自己拼的提示词——时间线 ask 项**同时**带无头来源标记(sdk)与固定抬头(head,
+    //   BATCH_RUN_PROMPT_HEAD;两者由 gate-ctx 直接从转录条目取)⇒ 不算人问(无头执行会话里没有人在对话,名词日记的提醒只会多耗一轮)。
+    //   其余一律照旧算问:交互会话里人打的字、经 SDK 桥接和模型对话的人(带 sdk、没有抬头;红队 BP-1)、别人自己写的无头脚本、
+    //   交互会话里人贴的以抬头开头的话(没有 sdk,人在场)、来源字段读不到的。ND 仍只提示。
+    //   V.launchAsk 只给变异用:"all" = 发车提示词也当人问;"sdkOnly" = 只看无头标记;"headOnly" = 只看抬头。
+    const launched = V.launchAsk === "all" ? () => false : V.launchAsk === "sdkOnly" ? (x) => x.sdk === true
+      : V.launchAsk === "headOnly" ? (x) => x.head === true : (x) => x.sdk === true && x.head === true;
+    const asked = (x) => x.k === "ask" && !launched(x);
+    const log = Array.isArray(ctx.turnLog) ? ctx.turnLog : null;
+    if (log && !log.some((x) => asked(x) && Q.test(mask(x.v)))) return [];
     if (V.noEscapes) return [m[1]];
     // 出路只认**晚于本轮最近一次名词提问**的动作与声明(红队 a2155edb BP-1:窗口内补了 winget 的日记、
     //   后又排队问 scoop,旧实现拿那次写入替两问一起结账;7e1392f BP-3 只在窗口前回扫里切过,窗口内没切)。
     //   时间线 `ctx.turnLog` 由 gate-ctx 按转录顺序给出(含被拦链上窗口前那段);「哪句算提问」在这里判、
     //   与上面触发用**同一个**句式与剥引文——非提问的排队消息(「顺便把 K 补上」)不切(BP-5)。
     //   没有时间线(旧调用方)⇒ 退回本轮全部动作与话(不切),与 a2155edb 之前窗口内的口径相同。
-    const log = Array.isArray(ctx.turnLog) ? ctx.turnLog : null;
     let after;
     if (log) {
       let last = -1;
-      if (!V.noCut) for (let i = 0; i < log.length; i++) if (log[i].k === "ask" && Q.test(mask(log[i].v))) last = i;
+      if (!V.noCut) for (let i = 0; i < log.length; i++) if (asked(log[i]) && Q.test(mask(log[i].v))) last = i;
       after = log.slice(last + 1);
     } else {
       after = [...(ctx.writes || []).map((v) => ({ k: "write", v })), ...(ctx.bashCmds || []).map((v, i) => ({ k: "bash", v, d: ctx.bashDialects?.[i] })), { k: "say", v: ctx.text || "" }];
@@ -4838,10 +4853,21 @@ const RULE_ND = {
     { name: "Bash 面提到日记即算动过(不看写入目标)", apply: (r) => ({ ...r, detect: (ctx) => RULE_ND.detect(ctx, { bashMention: true }) }) },
     // a2155edb BP-1:不按「最近一次名词提问」切 ⇒ 问 1 的日记替问 2 结账,必须被 `then` 正例逮住
     { name: "不按最近一次提问切(旧写入替新问题结账)", apply: (r) => ({ ...r, detect: (ctx) => RULE_ND.detect(ctx, { noCut: true }) }) },
+    // 批 317:发车脚本的提示词也当人问 ⇒ neg「317:发车脚本的执行提示 / 回修提示」逮住
+    { name: "317 发车脚本的提示词也当人问", apply: (r) => ({ ...r, detect: (ctx) => RULE_ND.detect(ctx, { launchAsk: "all" }) }) },
+    // 红队 BP-1:只看无头标记、不看抬头 ⇒ SDK 桥接里人问的被静音,pos「317 BP-1」逮住
+    { name: "317 不看抬头、只看无头标记", apply: (r) => ({ ...r, detect: (ctx) => RULE_ND.detect(ctx, { launchAsk: "sdkOnly" }) }) },
+    // 只看抬头、不看无头标记 ⇒ 交互会话里人贴的以抬头开头的话被静音,pos「317:交互会话里人贴了…」逮住
+    { name: "317 不看无头标记、只看抬头", apply: (r) => ({ ...r, detect: (ctx) => RULE_ND.detect(ctx, { launchAsk: "headOnly" }) }) },
   ],
   cases: {
     pos: [
       { user: "winget 到底是啥?", text: "winget 是 Windows 官方包管理器。" },
+      // 批 317:只豁免发车脚本拼的提示词(无头标记 + 固定抬头);其余一律照旧提示
+      { name: "317:交互会话里人打字问「X 是什么」、日记没动 ⇒ 照旧提示", user: "winget 是什么?", userAs: "typed", text: "winget 是 Windows 包管理器。" },
+      { name: "317 BP-1:带无头标记、没有抬头的人话(经 SDK 桥接和模型对话)问「X 是什么」⇒ 照旧提示", user: "winget 是什么?", userAs: "sdk", text: "winget 是 Windows 包管理器。" },
+      { name: "317:来源分不清(没有来源标记的老形态)⇒ 照旧提示", user: "scoop 是什么?", text: "scoop 是命令行包管理器。" },
+      { name: "317:交互会话里人贴了一段以发车抬头开头的话(没有无头标记,人在场)⇒ 照旧提示", user: `${BATCH_RUN_PROMPT_HEAD}\nwinget 是什么?`, userAs: "typed", text: "winget 是 Windows 包管理器。" },
       // 复核红队一轮 BP-4:「是什么样的 / 是什么作用」仍是名词问
       { name: "258 复核 BP-4a:是什么样的技术", user: "RVC 是什么样的技术?", text: "RVC 是检索式声音转换。" },
       { name: "258 复核 BP-4b:是什么作用", user: "worktree 是什么作用?", text: "worktree 让一个仓同时检出多个分支。" },
@@ -4870,6 +4896,9 @@ const RULE_ND = {
         bash: "if grep -q winget docs/noun-diary.md; then echo ok; fi" },
     ],
     neg: [
+      // 批 317:发车脚本拉起的无头执行会话,提示词里逐字带着用户原话或条件;那不是人在对话里问的 ⇒ 不提示
+      { name: "317:发车脚本的执行提示(无头标记 + 抬头)里含「是什么」⇒ 不提示", user: "你是批 9 的执行会话。\n## 用户原话(逐字)\nwinget 是什么?顺便装上。", userAs: "launcher", text: "winget 是 Windows 包管理器。" },
+      { name: "317:发车脚本的回修提示(无头标记 + 抬头)里含「是什么」⇒ 不提示", user: "回修第 1 轮,共 3 轮。\n### 不过项 1(check)\n检查要 scoop 是什么版本都能过", userAs: "launcher", text: "改了检查。" },
       // 批 258 ND 误报:问原因 / 状况不是问名词
       { name: "258 ND:到底是啥原因 ⇒ 不是名词问", user: "这闸老拦,到底是啥原因?", text: "原因是判据把关键词当成了提问。" },
       { name: "258 ND:是什么情况 ⇒ 不是名词问", user: "部署失败了,是什么情况?", text: "是 pnpm 的依赖校验没关。" },
