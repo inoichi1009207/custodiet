@@ -12,11 +12,14 @@
 //        [--finish-line "<终点线>"] [--max-turns 80] [--max-budget-usd 8] [--cap-usd 20] [--deadline-min 90]
 //        [--model <名>] [--judge-model opus] [--no-merge] [--push <远端名>] [--handoff-out <路径>] [--same-error-limit 3]
 //        [--route plan|criteria|direct [--route-reason "<一句>"]] [--triage-model <名>]
+//        [--setting-sources <user,project,local 的逗号组合>]   (批 316:只透传给执行与回修的拉起;缺省取 batch-triage.json 的
+//          executorSettingSources;两处都没给 ⇒ 不传。用户级钩子改写工具入参、auto 模式反复拒时给 project,local)
 //   node --no-warnings scripts/batch-run.mjs --status [<批号>]      只读:运行状态与 runs.jsonl
 //   node --no-warnings scripts/batch-run.mjs --self-test           临时 git 仓 + 真 batch-goal + 按剧本行事的假 claude
 // 退出码:0 = 已关账;10 = 停下了(交接已写);2 = 拒绝发车(什么都没起);1 = 内部错误(尽量也写交接)。
 // stdout 最后一行恒为 `BATCH_RUN_RESULT=<JSON>`(键:batch status reason reasonCode stage rounds acceptRounds costUsd
-//   sessionId worktree branch handoff ruler pushed notes triage)。进度信息一律写 stderr。
+//   sessionId worktree branch handoff ruler pushed notes triage settingSources)。进度信息一律写 stderr。
+//   (批 316)每次拉起数流式输出里的 permission_denied 事件,记进拉起记录的 denied;有就进回修提示、交接、notes——只是信息,不改判定。
 //
 // 分流(批 309,判词见 batch-triage.mjs):发车前检查的最后一步。
 //   给了 --route ⇒ 照它(source caller),不筛规则、不调模型——规则误判时的出路;
@@ -86,7 +89,7 @@ export function parseCli(argv) {
     return { mode: "status", batch: argv[1] ?? null };
   }
   const STR = { "--batch": "batch", "--instruction": "instruction", "--finish-line": "finishLine", "--model": "model", "--judge-model": "judgeModel", "--push": "push", "--handoff-out": "handoffOut",
-    "--route": "route", "--route-reason": "routeReason", "--triage-model": "triageModel" };
+    "--route": "route", "--route-reason": "routeReason", "--triage-model": "triageModel", "--setting-sources": "settingSources" };
   const NUM = { "--max-turns": "maxTurns", "--max-budget-usd": "maxBudgetUsd", "--cap-usd": "capUsd", "--deadline-min": "deadlineMin" };
   const INT0 = { "--same-error-limit": "sameErrorLimit" };   // 非负整数;0 = 关掉看守
   const PASS = new Set(["--cond", "--check", "--expect", "--expect-re"]);
@@ -134,6 +137,7 @@ export function parseCli(argv) {
   if (o.route !== undefined && !ROUTES.includes(o.route)) throw new Error(`--route「${o.route}」要是 ${ROUTES.join(" / ")} 之一`);
   if (o.routeReason !== undefined && o.route === undefined) throw new Error("--route-reason 要和 --route 一起给(比如 --route criteria --route-reason \"<理由>\")");
   if (o.triageModel !== undefined && !/^[\w.:[\]-]{1,80}$/.test(o.triageModel)) throw new Error(`--triage-model「${o.triageModel}」不像模型名`);
+  if (o.settingSources !== undefined) { try { o.settingSources = checkSettingSources(o.settingSources); } catch (e) { throw new Error(`--setting-sources ${e.message}`); } }
   return { mode: "run", ...DEFAULTS, ...o, conds: parsed.conds, checks: parsed.checks };
 }
 
@@ -152,7 +156,8 @@ export async function decideTriage(o, conf, { bin, askTriage = triageAsk } = {})
 const SRC_ZH = { rule: "规则", model: "模型", fallback: "兜底", caller: "调用方" };
 /** 判词 ⇒ 发车与否。返回 { refuse:{ code, why } } | { arm, conds, checks }(direct 补过条件与检查的)。纯函数。 */
 export function routeDecision(o, v, conf) {
-  const head = (zh) => `分流判「${zh}」(${SRC_ZH[v.source] || v.source}):${v.reason}`;
+  // 理由末尾自带的句号去掉:后面的话会自己接一个句号(批 316:原先出「。。」)
+  const head = (zh) => `分流判「${zh}」(${SRC_ZH[v.source] || v.source}):${String(v.reason ?? "").replace(/[\s。．.!！;；]+$/, "")}`;
   if (v.route === "plan") {
     return { refuse: { code: "triage-plan", why: `${head("完整计划")}。这句话该走完整计划(含对抗审计),发车脚本不收。判错了的出路:加 --route criteria --route-reason "<理由>"(带上 --cond 和至少一条 --check)重发` } };
   }
@@ -292,6 +297,40 @@ export function latestPerSlug(jobs) {
   return [...by.values()].sort((a, b) => String(a.startedAt).localeCompare(String(b.startedAt)));
 }
 
+// ── 设置来源与权限拒绝(批 316)────────────────────────────────────────────────────────
+// 执行会话加载哪几层设置:`claude --setting-sources <逗号分隔>`(user / project / local)。只做形状校验,不合法 ⇒ 用法错误拒绝发车。
+export const SETTING_SOURCES = Object.freeze(["user", "project", "local"]);
+/** 合法 ⇒ 段间空白去掉后的串;不合法 / 非字符串 / 空段 ⇒ 抛。纯函数。 */
+export function checkSettingSources(v) {
+  if (typeof v !== "string") throw new Error(`要是逗号分隔的字符串(每段是 ${SETTING_SOURCES.join(" / ")} 之一,比如 project,local),得到 ${JSON.stringify(v)}`);
+  const parts = v.split(",").map((s) => s.trim());
+  if (parts.some((s) => !SETTING_SOURCES.includes(s))) throw new Error(`「${v}」要是逗号分隔、每段是 ${SETTING_SOURCES.join(" / ")} 之一(比如 project,local)`);
+  return parts.join(",");
+}
+// 「工具调用被权限检查拒掉」:流式输出里的 {type:"system", subtype:"permission_denied", tool_name, message, …}(真跑日志里的形状,claude 2.1.327)。
+//   钩子在权限检查之后改了入参的那一类,拒绝文里写着 "a hook changed this call's input" / "The hook produced this input"。
+//   只是信息:进回修提示、交接、notes,不改任何判定。
+const HOOK_REWRITE_RE = /a hook changed (?:this|the) call's input|the hook produced this input/i;
+/** 一个流式事件 ⇒ { tool, hookRewrite } | null(不是拒绝事件)。纯函数。 */
+export function denialOf(ev) {
+  if (!ev || typeof ev !== "object" || ev.type !== "system" || ev.subtype !== "permission_denied") return null;
+  return { tool: typeof ev.tool_name === "string" && ev.tool_name ? ev.tool_name : "(未记工具名)", hookRewrite: HOOK_REWRITE_RE.test(`${ev.message ?? ""} ${ev.decision_reason ?? ""}`) };
+}
+/** [{tool,hookRewrite}] 或 [{count,tools,hookRewrite}](各次拉起的汇总)⇒ { count, tools:{工具:次数}, hookRewrite }。纯函数。 */
+export function summarizeDenials(list) {
+  const out = { count: 0, tools: {}, hookRewrite: 0 };
+  for (const d of list || []) {
+    if (!d) continue;
+    if (typeof d.count === "number") {
+      out.count += d.count; out.hookRewrite += d.hookRewrite || 0;
+      for (const [k, n] of Object.entries(d.tools || {})) out.tools[k] = (out.tools[k] || 0) + n;
+    } else { out.count++; out.tools[d.tool] = (out.tools[d.tool] || 0) + 1; if (d.hookRewrite) out.hookRewrite++; }
+  }
+  return out;
+}
+const toolsText = (tools) => Object.entries(tools || {}).map(([k, n]) => `${k}×${n}`).join("、");
+export const HOOK_RETRY_LINE = "工具调用被拒、而拒绝的话里给出了钩子改写后的入参时:下一条原样照那份入参重发一次,别自己另改参数;再被拒就换个办法,并在收尾里写明被拒的是什么。";
+
 // ── 提示词 ────────────────────────────────────────────────────────────────────────────
 function condLines(o) {
   const out = [];
@@ -310,6 +349,7 @@ function constraintLines(C) {
     "- 不跑 `batch-goal --arm` / `--clear` / `--force`(开批与关账由发车脚本做)。",
     `- 不推送、不合并、不切分支:就在当前工作树(分支 \`${C.branch}\`)里干。`,
     "- 不碰服务器内容,不产音视频。",
+    `- ${HOOK_RETRY_LINE}`,
     "",
     "## 收尾要求",
     "- 改动全部提交,做到工作树干净(新文件要先 `git add`)。",
@@ -336,11 +376,15 @@ export function execPrompt(C) {
   ].join("\n");
 }
 export function repairPrompt(C, k, items) {
+  // 批 316:上一轮(最近一次拉起)有工具调用被权限检查拒掉 ⇒ 多一段;没有 ⇒ 与原来逐字相同
+  const L = C.launches || [];
+  const dn = L.length ? L[L.length - 1].denied : null;
   return [
     `回修第 ${k} 轮,共 ${REPAIR_MAX} 轮。发车脚本验收没过,不过项如下(原文):`,
     "",
     ...items.map((it, i) => `### 不过项 ${i + 1}(${it.kind})\n${it.text}`),
     "",
+    ...(dn && dn.count > 0 ? [`## 上一轮有 ${dn.count} 次工具调用被权限检查拒掉`, `工具:${toolsText(dn.tools)}${dn.hookRewrite ? `;其中 ${dn.hookRewrite} 次是钩子改了入参` : ""}。做法:${HOOK_RETRY_LINE}`, ""] : []),
     `完成条件不变(批 ${C.o.batch}):`,
     ...condLines(C.o),
     "",
@@ -438,12 +482,13 @@ function runClaude({ bin, args, cwd, input, log, deadlineAt, env, onPid, keepStd
     const out = fs.createWriteStream(log, { flags: "a" });
     out.write(`# batch-run ${new Date().toISOString()} bin=${bin.how} args=${args.join(" ")}\n`);
     let settled = false, killed = false, result = null, buf = "", all = "", spawnError = null, timer = null, hit = null, child = null, graceTimer = null, killStuck = null;
+    const denials = [];   // 批 316:工具调用被权限检查拒掉的事件(只是信息)
     const done = (code) => {
       if (settled) return; settled = true;
       if (timer) clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);
       if (buf) onLine(buf);
-      out.end(() => resolve({ code, killed, result, spawnError, watch: hit, killStuck, ms: Date.now() - t0, stdout: all }));
+      out.end(() => resolve({ code, killed, result, spawnError, watch: hit, killStuck, ms: Date.now() - t0, stdout: all, denials }));
     };
     // 看守命中或到截止时间 ⇒ 杀进程树;杀的动作发出去后进程迟迟不退(或根本杀不了)⇒ 宽限到了就不再等:
     //   松开它的管道与引用(否则本进程退不出去),按已经定下的原因停,并把「这个进程可能还活着」交给上层写进交接。
@@ -467,6 +512,8 @@ function runClaude({ bin, args, cwd, input, log, deadlineAt, env, onPid, keepStd
       let o;
       try { o = JSON.parse(s); } catch { return; /* 不是整行 JSON */ }
       if (o && o.type === "result") result = o;
+      const dn = denialOf(o);
+      if (dn) denials.push(dn);
       if (!watch || hit || settled) return;
       const h = watch.feed(o);
       if (!h) return;
@@ -514,7 +561,7 @@ function stateOf(C) {
     pid: process.pid, childPid: C.childPid ?? null, sessionId: C.sid, launcherSession: C.launcherSid,
     worktree: fwd(C.wt), branch: C.branch, base: C.base, baseCommit: C.baseCommit,
     caps: { maxTurns: o.maxTurns, maxBudgetUsd: o.maxBudgetUsd, capUsd: o.capUsd, deadline: new Date(C.deadlineAt).toISOString(), sameErrorLimit: o.sameErrorLimit ?? null },
-    model: o.model ?? null, judgeModel: o.judgeModel, instruction: o.instruction,
+    model: o.model ?? null, judgeModel: o.judgeModel, settingSources: C.settingSources ?? null, instruction: o.instruction,
     rounds: C.launches, acceptRounds: R.acceptRounds, failHistory: C.failHistory.map((f) => f.map((i) => i.kind)),
     judge: C.judge, triage: C.triage ?? null, costUsd: round4(C.spent), merged: C.merged, pushed: R.pushed, handoff: R.handoff, ruler: R.ruler, notes: R.notes,
     startedAt: new Date(C.startMs).toISOString(), updatedAt: new Date().toISOString(),
@@ -525,7 +572,7 @@ function saveState(C) {
 }
 function note(C, s) { C.R.notes.push(s); say(s); }
 function emitResult(R) {
-  const keys = ["batch", "status", "reason", "reasonCode", "stage", "rounds", "acceptRounds", "costUsd", "sessionId", "worktree", "branch", "handoff", "ruler", "pushed", "notes", "triage"];
+  const keys = ["batch", "status", "reason", "reasonCode", "stage", "rounds", "acceptRounds", "costUsd", "sessionId", "worktree", "branch", "handoff", "ruler", "pushed", "notes", "triage", "settingSources"];
   process.stdout.write(RESULT_KEY + JSON.stringify(Object.fromEntries(keys.map((k) => [k, R[k] ?? (k === "notes" ? [] : k === "pushed" ? false : null)]))) + "\n");
 }
 
@@ -580,7 +627,8 @@ async function launch(C, prompt, resume) {
   R.stage = "launch";
   const args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto",
     "--max-turns", String(o.maxTurns), "--max-budget-usd", fmtUsd(Math.min(o.maxBudgetUsd, o.capUsd - C.spent)),
-    ...(o.model ? ["--model", o.model] : []), ...(resume ? ["--resume", C.sid] : ["--session-id", C.sid])];
+    ...(o.model ? ["--model", o.model] : []), ...(C.settingSources ? ["--setting-sources", C.settingSources] : []),   // 批 316:只给执行与回修;两处都没给 ⇒ 不传
+    ...(resume ? ["--resume", C.sid] : ["--session-id", C.sid])];
   const log = path.join(C.runDir, `${o.batch}-r${k}.log`);
   say(`第 ${k} 次拉起(${resume ? `回修第 ${C.repairs} 轮` : "执行"}),日志 ${fwd(log)}`);
   // 看守只挂执行与回修的拉起(方向复核那次不挂);sameErrorLimit 0 ⇒ 不挂
@@ -601,8 +649,10 @@ async function launch(C, prompt, resume) {
   if (costKnown) { C.spent += cost; C.sessionCostSeen = total; }
   else note(C, `第 ${k} 次拉起没有花费读数(按 0 计)`);
   if (r.killStuck) note(C, `第 ${k} 次拉起的执行会话杀不掉或迟迟不退(pid ${r.killStuck}),发车脚本没有再等它:请手工确认这个进程已经不在,再接着干`);
+  const denied = summarizeDenials(r.denials);
+  if (denied.count) say(`第 ${k} 次拉起里有 ${denied.count} 次工具调用被权限检查拒掉(${toolsText(denied.tools)};钩子改了入参 ${denied.hookRewrite} 次)`);
   C.launches.push({ k, kind: resume ? "repair" : "exec", cls: c.cls, exitCode: r.code, subtype: r.result?.subtype ?? null, isError: r.result?.is_error ?? null,
-    turns: r.result?.num_turns ?? null, costUsd: costKnown ? round4(cost) : null, ms: r.ms, log: fwd(log), watch: r.watch || null, ...(r.spawnError ? { spawnError: r.spawnError } : {}) });
+    turns: r.result?.num_turns ?? null, costUsd: costKnown ? round4(cost) : null, ms: r.ms, log: fwd(log), watch: r.watch || null, denied, ...(r.spawnError ? { spawnError: r.spawnError } : {}) });
   C.lastResultText = String(r.result?.result ?? "");
   R.rounds = C.launches.length; R.costUsd = round4(C.spent);
   saveState(C);
@@ -856,6 +906,11 @@ function stuckSection(C) {
     L.push(`  - 入参(JSON,前 300 字):${w.input}`);
     L.push(`  - 错误(空白已折叠,前 500 字):${w.error || "(空)"}`);
   }
+  const dn = summarizeDenials(C.launches.map((r) => r.denied));   // 批 316:只是信息;没有就不写这一行
+  if (dn.count) {
+    L.push(`- 被权限检查拒掉的工具调用:共 ${dn.count} 次——${C.launches.filter((r) => r.denied?.count).map((r) => `第 ${r.k} 次拉起 ${toolsText(r.denied.tools)}`).join(";")}${dn.hookRewrite ? `;其中 ${dn.hookRewrite} 次是钩子改了入参` : ""}`);
+    if (dn.hookRewrite) L.push("  - 用户级配置里有钩子改写工具入参时,auto 模式的权限分类器会拒掉改写后的调用。出路:带 `--setting-sources project,local` 重发(执行会话不加载用户级的钩子与插件;代价是用户级的规矩文件、插件、技能也不加载),或关掉那个钩子");
+  }
   L.push(`- 方向复核:${C.judge ? (C.judge.verdict ? `判「${C.judge.verdict}」` : `判不了(${C.judge.why})`) : "没拉"}`);
   L.push(`- 花费:累计 ${round4(C.spent)} 美元 / 整批上限 ${o.capUsd} 美元(单次拉起上限 ${o.maxBudgetUsd} 美元,轮数上限 ${o.maxTurns});整批截止 ${new Date(C.deadlineAt).toISOString()}`);
   L.push(`- 执行会话号:${C.sid}`);
@@ -879,13 +934,16 @@ function writeHandoff(C) {
 function appendRun(C) {
   const { o, R } = C;
   const row = { at: new Date().toISOString(), batch: o.batch, status: R.status, reason: R.reason, reasonCode: R.reasonCode, stage: R.stage,
-    rounds: C.launches.map((r) => ({ k: r.k, kind: r.kind, cls: r.cls, turns: r.turns, costUsd: r.costUsd, ms: r.ms })),
+    rounds: C.launches.map((r) => ({ k: r.k, kind: r.kind, cls: r.cls, turns: r.turns, costUsd: r.costUsd, ms: r.ms, denied: r.denied?.count ?? 0 })),
     acceptRounds: R.acceptRounds, judge: C.judge ? (C.judge.verdict || "判不了") : null, watch: C.watchHit || null, triage: C.triage ?? null, costUsd: round4(C.spent),
-    model: o.model ?? null, judgeModel: o.judgeModel, sessionId: C.sid, ruler: R.ruler, pushed: R.pushed, totalMs: Date.now() - C.startMs };
+    model: o.model ?? null, judgeModel: o.judgeModel, settingSources: C.settingSources ?? null, sessionId: C.sid, ruler: R.ruler, pushed: R.pushed, totalMs: Date.now() - C.startMs };
   try { fs.mkdirSync(C.runDir, { recursive: true }); fs.appendFileSync(path.join(C.runDir, "runs.jsonl"), JSON.stringify(row) + "\n", "utf8"); }
   catch (e) { say(`runs.jsonl 写不进去(${e.code || e.message})`); }
 }
 function finish(C, status, exitCode) {
+  // 批 316:被权限检查拒掉的次数在 notes 里带一句(放在交接写完之后:交接的「卡在哪」已有自己的那一行,不重复)
+  const dn = summarizeDenials((C.launches || []).map((r) => r.denied));
+  if (dn.count) note(C, `执行会话里有 ${dn.count} 次工具调用被权限检查拒掉(${toolsText(dn.tools)}${dn.hookRewrite ? `;其中 ${dn.hookRewrite} 次是钩子改了入参,可试 --setting-sources project,local` : ""});只是信息,不改判定`);
   C.R.status = status;
   saveState(C);
   appendRun(C);
@@ -960,6 +1018,18 @@ async function runBatch(o) {
   const conf = readTriageConfig(pf.root);
   if (conf.error) say(conf.error);
   for (const n of conf.notes) say(n);
+  // 批 316:执行会话加载哪几层设置。命令行优先,其次 batch-triage.json 的 executorSettingSources;两处都没给 ⇒ null(不传,照旧)。
+  //   配置里的值不合法 ⇒ 按用法错误拒绝发车(在分流之前:不花钱、什么都不留)。命令行给了就不看配置里的值。
+  let settingSources = o.settingSources ?? null;
+  if (settingSources === null && conf.executorSettingSources != null) {
+    try { settingSources = checkSettingSources(conf.executorSettingSources); }
+    catch (e) {
+      R.status = "refused"; R.reasonCode = "usage";
+      R.reason = `${TRIAGE_CONFIG_FILE} 的 executorSettingSources ${e.message}。出路:改好这个键(或删掉它),或在命令行带 --setting-sources <值> 覆盖它`;
+      say(`拒绝发车:${R.reason}`); emitResult(R); return 2;
+    }
+  }
+  R.settingSources = settingSources;
   const tv = await decideTriage(o, conf, { bin: pf.claude });
   R.triage = tv; R.costUsd = round4(Number.isFinite(tv.costUsd) ? tv.costUsd : 0);
   say(`分流:${tv.route}(${tv.source})${tv.reason}`);
@@ -971,7 +1041,7 @@ async function runBatch(o) {
   const sidEnv = process.env.CLAUDE_CODE_SESSION_ID;
   const C = { o, R, ...pf, sid: crypto.randomUUID(), launcherSid: typeof sidEnv === "string" && /^[\w-]{8,80}$/.test(sidEnv) ? sidEnv : null,
     startMs, deadlineAt: startMs + o.deadlineMin * 60_000, spent: Number.isFinite(tv.costUsd) ? tv.costUsd : 0, triage: tv, launches: [], failHistory: [], lastItems: [], lastUnknown: [],
-    judge: null, repairs: 0, merged: false, pushedNow: false, childPid: null, armedAt: null, lastResultText: "", lastCheck: null, sessionCostSeen: null, watchHit: null };
+    judge: null, repairs: 0, merged: false, pushedNow: false, childPid: null, armedAt: null, lastResultText: "", lastCheck: null, sessionCostSeen: null, watchHit: null, settingSources };
   R.sessionId = C.sid;
   try { return await drive(C); }
   catch (e) {
@@ -1156,7 +1226,37 @@ async function selfTest() {
   { const C = { o: { batch: "x", instruction: "原话一字不差", conds: ["甲"], checks: [{ i: 0, cmd: "test -f a" }], finishLine: "到 a 为止" }, branch: "batch-run/x" };
     const p = execPrompt(C), r = repairPrompt(C, 2, [{ kind: "check", text: "没过" }]);
     t("提示词:执行提示含原话、条件与检查、终点线、约束与 batch-goal 绝对路径命令形", [p.includes("原话一字不差"), p.includes("条件1:甲"), p.includes("`test -f a`"), p.includes("到 a 为止"), p.includes("不跑 `batch-goal --arm` / `--clear` / `--force`"), p.includes(`"${BG_FWD}" --outcome`), p.includes("条件N:未达成:<理由>")], [true, true, true, true, true, true, true]);
-    t("提示词:回修提示写明第几轮、列不过项、重申约束", [r.startsWith("回修第 2 轮,共 3 轮"), r.includes("没过"), r.includes("不推送、不合并、不切分支")], [true, true, true]); }
+    t("提示词:回修提示写明第几轮、列不过项、重申约束", [r.startsWith("回修第 2 轮,共 3 轮"), r.includes("没过"), r.includes("不推送、不合并、不切分支")], [true, true, true]);
+    // 批 316:执行与回修都带「被拒、拒绝里给了钩子改写后的入参 ⇒ 原样重发一次,再拒就换办法并在收尾写明」
+    t("提示词(批 316):执行与回修提示都带「钩子改写后的入参原样重发一次」那条约束", [p.includes(HOOK_RETRY_LINE), r.includes(HOOK_RETRY_LINE), HOOK_RETRY_LINE.includes("钩子改写后的入参") && HOOK_RETRY_LINE.includes("原样") && HOOK_RETRY_LINE.length < 140], [true, true, true]);
+    // 上一轮没有被拒 ⇒ 回修提示和没有拒绝记录时逐字相同;有 ⇒ 多一段,写次数、工具、做法
+    const Cd = (denied) => ({ ...C, launches: [{ k: 1, kind: "exec", denied }] });
+    const r0 = repairPrompt(Cd({ count: 0, tools: {}, hookRewrite: 0 }), 2, [{ kind: "check", text: "没过" }]);
+    const r3 = repairPrompt(Cd({ count: 3, tools: { Bash: 2, PowerShell: 1 }, hookRewrite: 3 }), 2, [{ kind: "check", text: "没过" }]);
+    t("提示词(批 316):上一轮没被拒 ⇒ 回修提示与没有拒绝记录时逐字相同;被拒 3 次 ⇒ 恰好一段,写次数、工具名、钩子改写、做法",
+      [r0 === r, r3.split("被权限检查拒掉").length - 1, r3.includes("上一轮有 3 次工具调用被权限检查拒掉"), r3.includes("Bash×2"), r3.includes("PowerShell×1"), r3.includes("3 次是钩子改了入参"), r3.split(HOOK_RETRY_LINE).length - 1 >= 2],
+      [true, 1, true, true, true, true, true]); }
+  { // 批 316:认「工具调用被权限检查拒掉」——以真实日志里的事件形状为准(type system / subtype permission_denied)
+    const ev = (tool, msg) => ({ type: "system", subtype: "permission_denied", tool_name: tool, tool_use_id: "toolu_x", decision_reason_type: "classifier", decision_reason: "Classifier unavailable", message: msg });
+    const HOOK = "The server-side auto mode classifier gave no verdict for Bash: a hook changed this call's input after auto mode reviewed it, so the review does not cover what would run. The hook produced this input: {\"command\":\"true\",\"timeout\":10000}. In your next response, issue the Bash call once more with exactly that input";
+    t("拒绝事件(批 316):钩子改写那一类认得出;别的拒绝只记工具;不是拒绝事件 ⇒ null",
+      [denialOf(ev("Bash", HOOK)), denialOf(ev("Write", "denied by classifier: looks destructive")), denialOf({ type: "user", message: { content: [{ type: "tool_result", is_error: true, content: HOOK }] } }), denialOf({ type: "system", subtype: "init" }), denialOf(null)],
+      [{ tool: "Bash", hookRewrite: true }, { tool: "Write", hookRewrite: false }, null, null, null]);
+    t("拒绝事件(批 316):汇总次数、按工具计数、钩子改写几次;空 ⇒ 0",
+      [summarizeDenials([{ tool: "Bash", hookRewrite: true }, { tool: "PowerShell", hookRewrite: true }, { tool: "Bash", hookRewrite: false }]), summarizeDenials([])],
+      [{ count: 3, tools: { Bash: 2, PowerShell: 1 }, hookRewrite: 2 }, { count: 0, tools: {}, hookRewrite: 0 }]); }
+  { // 批 316:--setting-sources 形状校验(逗号分隔、每段 user / project / local)
+    const ss = (v) => { try { return parseCli(["--batch", "x", "--instruction", "做", "--setting-sources", v]).settingSources; } catch { return "throw"; } };
+    t("命令行(批 316):--setting-sources 收 project,local / user / 段间空白归一;空段、认不出的词、给两次 ⇒ 抛;不给 ⇒ 没有这个值",
+      [ss("project,local"), ss("user"), ss("project, local"), ss("project,,local"), ss("project,bogus"), ss("Project"),
+        (() => { try { parseCli(["--batch", "x", "--instruction", "做", "--setting-sources", "user", "--setting-sources", "local"]); return "ok"; } catch { return "throw"; } })(),
+        parseCli(["--batch", "x", "--instruction", "做"]).settingSources],
+      ["project,local", "user", "project,local", "throw", "throw", "throw", "throw", undefined]);
+    t("配置(批 316):checkSettingSources 合法 ⇒ 归一后的串;不合法 / 非字符串 ⇒ 抛", [checkSettingSources("local,project"), (() => { try { checkSettingSources(["project"]); return "ok"; } catch { return "throw"; } })(), (() => { try { checkSettingSources(""); return "ok"; } catch { return "throw"; } })()], ["local,project", "throw", "throw"]); }
+  { // 批 316:拒绝那段话里不出双句号(理由本身以句号结尾时)
+    const P0 = parseCli(["--batch", "x", "--instruction", "做"]);
+    const whys = ["plan", "criteria", "direct"].map((rt) => routeDecision(P0, { route: rt, reason: "理由以句号结尾。", source: "model" }, { planPatterns: [], model: null, directCheck: null }).refuse?.why || "");
+    t("出路(批 316):理由以句号结尾 ⇒ 三种拒绝那段话里都没有「。。」,理由原文还在", [whys.map((w) => w.includes("。。")), whys.map((w) => w.includes("理由以句号结尾"))], [[false, false, false], [true, true, true]]); }
 
   // ── 端到端:临时 git 仓 + 真 batch-goal + 假 claude ──
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "batch-run-st-"));
@@ -1414,6 +1514,50 @@ async function selfTestE2E(t, tmp) {
     const r = run("t9b", argsFor("t9b", ["--push", "privr"]), { steps: [{ actions: [W("t9b.txt"), CM], result: ok() }] });
     const remote = (g(A, "ls-remote", "privr", "refs/heads/main").out.split(/\s+/)[0] || "");
     t("⑨ 远端在私仓名单 ⇒ 推了、回读等于本地基分支、关账", [r.code, r.res.status, r.res.pushed, remote === g(A, "rev-parse", "main").out && !!remote], [0, "closed", true, true]); }
+
+  // ㉒–㉔ 批 316:执行会话加载哪几层设置(--setting-sources)与「工具调用被权限检查拒掉」
+  const readH = (r) => { try { return fs.readFileSync(r.res.handoff, "utf8"); } catch { return ""; } };
+  const DENY = "被权限检查拒掉";
+  { // 两处都没给 ⇒ 拉起命令里没有这个选项;没有拒绝事件 ⇒ 回修提示、交接、notes 三处都不出现(用 ② ③ 已经跑过的那几次拉起看)
+    const c2 = (() => { try { return fs.readFileSync(J(tmp, "plans", "t2.calls.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } })();
+    const c3 = (() => { try { return fs.readFileSync(J(tmp, "plans", "t3.calls.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } })();
+    let st3 = {}; try { st3 = JSON.parse(fs.readFileSync(J(RUN, "t3.json"), "utf8")); } catch { st3 = {}; }
+    const h3 = (() => { try { return fs.readFileSync(st3.handoff || "", "utf8"); } catch { return ""; } })();
+    t("㉒ 两处都没给 ⇒ 执行、回修、方向复核的拉起都不带 --setting-sources;运行状态记 null;没被拒 ⇒ 回修提示、交接、notes 里都没有拒绝那一段",
+      [c2.length > 1 && c3.length > 3, [...c2, ...c3].some((c) => has(c.argv, "--setting-sources")), st3.settingSources, c2.filter((c) => c.kind === "exec").some((c) => c.stdin.includes(DENY)), !!h3 && !h3.includes(DENY), (st3.notes || []).some((n) => n.includes(DENY)), st3.rounds?.[0]?.denied?.count],
+      [true, false, null, false, true, false, 0]); }
+  { // 命令行给了(配置里也给了另一个值:命令行优先)⇒ 执行与回修都带、方向复核不带;第 1 次拉起里有 2 次钩子改写一类的拒绝
+    fs.writeFileSync(J(A, TRIAGE_CONFIG_FILE), JSON.stringify({ executorSettingSources: "user" }));
+    const den = (tool, i) => ({ type: "system", subtype: "permission_denied", tool_name: tool, tool_use_id: `toolu_d${i}`, decision_reason_type: "classifier", decision_reason: "Classifier unavailable",
+      message: `The server-side auto mode classifier gave no verdict for ${tool}: a hook changed this call's input after auto mode reviewed it. The hook produced this input: {"command":"true","timeout":10000}.` });
+    const r = run("t22", argsFor("t22", ["--setting-sources", "project,local"]), { steps: [{ actions: [], stream: [den("Bash", 1), den("PowerShell", 2)], result: ok() }, { actions: [], result: ok() }],
+      judge: [{ result: { text: "方向判定:该停" } }] });
+    fs.rmSync(J(A, TRIAGE_CONFIG_FILE), { force: true });
+    const h = readH(r);
+    let st = {}; try { st = JSON.parse(fs.readFileSync(J(RUN, "t22.json"), "utf8")); } catch { st = {}; }
+    const row = lastRun("t22");
+    t("㉓ --setting-sources project,local(配置里是 user)⇒ 执行与回修的拉起都带 project,local、方向复核不带;运行状态、runs.jsonl、结果行都记下",
+      [r.code, r.res.reasonCode, r.exec.map((c) => valAfter(c.argv, "--setting-sources")), r.judge.length, has(r.judge[0]?.argv || [], "--setting-sources"), st.settingSources, row?.settingSources, r.res.settingSources],
+      [10, "judge-stop", ["project,local", "project,local"], 1, false, "project,local", "project,local", "project,local"]);
+    const repairStdin = r.exec[1]?.stdin || "";
+    t("㉓ 被拒 2 次 ⇒ 拉起记录有次数、工具名、钩子改写;回修提示、交接、notes 里各出现一次",
+      [st.rounds?.[0]?.denied, st.rounds?.[1]?.denied?.count, row?.rounds?.[0]?.denied, repairStdin.split(DENY).length - 1, repairStdin.includes("上一轮有 2 次工具调用被权限检查拒掉"),
+        h.split(DENY).length - 1, h.includes("Bash×1") && h.includes("PowerShell×1"), r.res.notes.filter((n) => n.includes(DENY)).length],
+      [{ count: 2, tools: { Bash: 1, PowerShell: 1 }, hookRewrite: 2 }, 0, 2, 1, true, 1, true, 1]); }
+  { // 配置给了、命令行没给 ⇒ 用配置的
+    fs.writeFileSync(J(A, TRIAGE_CONFIG_FILE), JSON.stringify({ executorSettingSources: "project" }));
+    const r = run("t23", argsFor("t23"), { steps: [{ actions: [W("t23.txt"), CM], result: ok() }] });
+    fs.rmSync(J(A, TRIAGE_CONFIG_FILE), { force: true });
+    t("㉓ 配置里 executorSettingSources: project、命令行没给 ⇒ 执行会话带 --setting-sources project,关账,结果行记 project",
+      [r.code, r.res.status, valAfter(r.exec[0]?.argv || [], "--setting-sources"), r.res.settingSources], [0, "closed", "project", "project"]); }
+  { // 值不合法 ⇒ 按用法错误拒绝发车(命令行的、配置里的),什么都不起
+    const r1 = run("t24a", argsFor("t24a", ["--setting-sources", "project,bogus"]), { steps: [{ actions: [W("t24a.txt"), CM], result: ok() }] });
+    fs.writeFileSync(J(A, TRIAGE_CONFIG_FILE), JSON.stringify({ executorSettingSources: "everything" }));
+    const r2 = run("t24b", argsFor("t24b"), { steps: [{ actions: [W("t24b.txt"), CM], result: ok() }] });
+    fs.rmSync(J(A, TRIAGE_CONFIG_FILE), { force: true });
+    t("㉔ --setting-sources 或配置的 executorSettingSources 不合法 ⇒ 退出 2、refused / usage、没起 claude、什么都不留;拒绝那段话写出路",
+      [r1.code, r1.res.reasonCode, r1.calls.length, left("t24a"), r2.code, r2.res.status, r2.res.reasonCode, r2.calls.length, left("t24b"), /executorSettingSources/.test(r2.res.reason || "") && /--setting-sources/.test(r2.res.reason || "")],
+      [2, "usage", 0, [false, false, false], 2, "refused", "usage", 0, [false, false, false], true]); }
 }
 
 // ── 入口 ──────────────────────────────────────────────────────────────────────────────
