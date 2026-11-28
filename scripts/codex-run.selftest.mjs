@@ -1076,6 +1076,45 @@ export async function runSelfTest({ self }) {
     try { fs.rmSync(lab, { recursive: true, force: true }); } catch { /* 留着也无害 */ }
   }
 
+  // ── 批 313:作业记录带闸引擎指纹(规则 P 的跨模型格只认 gateFp == 现值)──
+  {
+    const { launchGateFp } = selfMod;
+    t("313 --fp:16 位十六进制 ⇒ 收(转小写);别的形状 ⇒ 拒(退出码 1)", () => {
+      eq(parseArgs(["--task", "x.md", "--fp", "A1B2C3D4E5F60718"]).fp, "a1b2c3d4e5f60718");
+      for (const bad of ["P", "a1b2c3", "a1b2c3d4e5f60718ff", "--task"]) {
+        let code = null; try { parseArgs(["--fp", bad]); } catch (e) { code = e.exitCode; }
+        eq(code, 1, `--fp ${bad}`);
+      }
+    });
+    const fake = (top, out) => (cmd, args) => (cmd === "git" ? (top ? { status: 0, stdout: `${top}\n` } : { status: 128, stdout: "" }) : { status: out ? 0 : 1, stdout: out || "" });
+    t("314 没取到闸指纹 ⇒ 输出里明说一行(关账时跨模型那一格不会认它);取到了 ⇒ 不说", () => {
+      eq(/没取到闸指纹[\s\S]*跨模型那一格不会认它/.test(String(selfMod.gateFpNote({}))), true);
+      eq(selfMod.gateFpNote({ gateFp: "a1b2c3d4e5f60718" }), null);
+    });
+    t("313 launchGateFp:显式 --fp 优先(不跑工具);取不到顶层 / 那棵树没装闸 ⇒ 不带", () => {
+      eq(JSON.stringify(launchGateFp(sandbox, "a1b2c3d4e5f60718", fake("/repo", null))), JSON.stringify({ gateFp: "a1b2c3d4e5f60718", gateTop: "/repo", gateFpHow: "flag" }));
+      eq(JSON.stringify(launchGateFp(sandbox, null, fake(null, null))), "{}");
+      eq(JSON.stringify(launchGateFp(sandbox, null, fake(sandbox, "GATE_FP=a1b2c3d4e5f60718\n"))), "{}", "sandbox 里没有 scripts/lib/gate-review.mjs");
+    });
+    // 端到端:临时仓里放一份本仓的 gate-review.mjs 与一个闸文件,真跑 git 与工具 ⇒ 指纹与工具自己算的一致
+    const lab = fs.mkdtempSync(path.join(os.tmpdir(), "codex-run-313-"));
+    try {
+      const env = { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(lab) };
+      const g = (...a) => spawnSync("git", a, { cwd: lab, encoding: "utf8", env, windowsHide: true, timeout: 20000 });
+      g("init", "-q");
+      fs.mkdirSync(path.join(lab, "scripts", "lib"), { recursive: true });
+      fs.copyFileSync(new URL("./lib/gate-review.mjs", import.meta.url), path.join(lab, "scripts", "lib", "gate-review.mjs"));
+      fs.writeFileSync(path.join(lab, "scripts", "lib", "gate-rules.mjs"), "export const x = 1;\n");
+      const got = launchGateFp(lab, null);
+      const tool = spawnSync(process.execPath, ["--no-warnings", path.join(lab, "scripts", "lib", "gate-review.mjs"), "--gate-fp", "--dir", lab], { encoding: "utf8", windowsHide: true, timeout: 20000 });
+      t("313 launchGateFp 端到端:没提交的闸改动也算进去;与 --gate-fp 打印的同值;带 gateTop", () => {
+        eq(got.gateFpHow, "computed");
+        eq(`GATE_FP=${got.gateFp}`, String(tool.stdout || "").trim().split(/\r?\n/)[0]);
+        eq(path.resolve(got.gateTop).toLowerCase(), path.resolve(fs.realpathSync.native(lab)).toLowerCase());
+      });
+    } finally { try { fs.rmSync(lab, { recursive: true, force: true }); } catch { /* 留着也无害 */ } }
+  }
+
   fs.rmSync(sandbox, { recursive: true, force: true });
 
   process.stdout.write(`PASS ${pass} / FAIL ${fails.length}\n`);

@@ -29,17 +29,7 @@ import { CARRIER_SURFACE, normPath } from "./lib/gate-carriers.mjs";
 //   (形态:旧=[] 新=[D],新引擎在旧的看不到的文本上响)。
 //   并行 diff 的价值正在于此:它逮的是**我的迁移错误**,不是规则错误。
 
-// P 三通道配额阈值:缺省 2026-11-08 起为 10(ADR 0041)。P 的正反例是按「第五笔」写的(验的是计数逻辑本身),
-//   所以跑用例时把阈值钉回 5;缺省值另由下面这一条单独断言,两件事各验各的。H.rearm() 每次调用现读环境变量。
-{
-  const P_RULE = RULES.find((r) => r.id === "P");
-  const saved = process.env.STOP_CLOSURE_P_REARM;
-  delete process.env.STOP_CLOSURE_P_REARM;
-  const dflt = P_RULE?._p?.rearm?.();
-  if (dflt !== 10) { console.error(`FAIL  P 三通道配额缺省阈值应为 10(ADR 0041),实为 ${dflt}`); process.exitCode = 1; }
-  else console.log("PASS  P 三通道配额缺省阈值 = 10(ADR 0041)");
-  process.env.STOP_CLOSURE_P_REARM = saved ?? "5";
-}
+// (批 313:P 的三通道宽限阈值 STOP_CLOSURE_P_REARM 随宽限一起删去——P 改按闸引擎内容指纹判,原「钉回 5 / 断言缺省 10」两件不再有对象。)
 
 // 已知且**刻意**的行为分歧:key=规则 id,value=为什么。
 // 空表示「该条应当与旧实现完全等价」。
@@ -239,18 +229,15 @@ console.log("正反例:");
 //   第十八次:`justAdded`(批 285,D136②)——「同轮造件分两次提交」这一漏放形态原先在夹具层无机器证人(只能拿 tracked 近似);
 //     注入面与 tracked / preExisted 同形,值为仓根相对路径数组。只补夹具通道,不改任何判据。
 //   第十七次:`batchEverArmed`(批 265,K0 在「从没立过批的仓」不判;实时 hook 才注入,夹具不加写不出这一形)。
-const FIXTURE_KEYS = new Set(["name", "text", "commit", "write", "written", "bash", "ps", "read", "grep", "web", "agent", "mcp", "skill", "tracked", "justAdded", "preExisted", "batchGoal", "batchEverArmed", "pLedger", "prior", "user", "bgTasks", "debtFacts", "diffFacts", "headFacts", "resolveRev", "hookCheckout", "gateTouched", "at", "then", "expectBlock", "priorFar", "codexJobs", "installNames", "bashBg", "repoCheckouts", "toolRegisterPresent"]);
+const FIXTURE_KEYS = new Set(["name", "text", "commit", "write", "written", "bash", "ps", "read", "grep", "web", "agent", "mcp", "skill", "tracked", "justAdded", "preExisted", "batchGoal", "batchEverArmed", "prior", "user", "bgTasks", "debtFacts", "resolveRev", "hookCheckout", "at", "then", "expectBlock", "priorFar", "reviewFacts", "installNames", "bashBg", "repoCheckouts", "toolRegisterPresent"]);
+//   第二十一次:`reviewFacts`(批 313)——P 的判定事实(lib/gate-review.mjs gatherReviewFacts 的形状:current / accepted / lastBaseline / base /
+//     rows / jobs / vendored / since …),注入通道,不进 entries;这里包成惰性函数交 ctx.reviewFacts。同批删去 P 专用的 pLedger / headFacts /
+//     diffFacts / gateTouched / codexJobs 五个键(P 不再读它们;再写会被键名校验拦下)。
 //   第二十次:`installNames`(批 305)——安装方配置里的两份确切名字名单(部署脚本文件名 / 私仓仓名),注入通道,不进 entries。
 //     W 的部署脚本那一支、DP 的私仓短路改读它之后,「配了这个名字 / 没配」两半在夹具里要分得开;不写 ⇒ 不传(两个空名单)。
 //     值 `{ deployScripts?: string[], privateRepos?: string[] }`;子键与值形状都校验(写成字符串会被 buildCtx 静默归空)。
 const INSTALL_NAMES_KEYS = new Set(["deployScripts", "privateRepos", "debtTables"]);   // 批 309 C-4:debtTables
-//   第十九次:`codexJobs`(批 297,D203)——P 跨模型格改认 codex-run 自己写的作业记录后,「命令长这样、有 / 没有合格记录」
-//     两半在夹具里要分得开;注入通道,不进 entries。值 `{ root, upper?, jobs:[{ id?, state, startedAt, endedAt?, resultAt?, cwd?, top, threadId,
-//     exitCode, failLines? }] }`(r2:upper = 此刻 / 本轮结束;top = cwd 所在 git 顶层;failLines = 失败行),
-//     这里包成惰性函数交 ctx.codexJobs;顶层与记录子键都做白名单校验(拼错的键同样会被静默丢弃)。不写 ⇒ 不传(该格只剩 MCP 通路)。
-// 批 302(D205):加 binSource / unavailable(codex-run 结构化字段);failLines 留着认旧夹具(P 已不读它)
-const CODEX_JOB_KEYS = new Set(["id", "state", "startedAt", "endedAt", "resultAt", "cwd", "top", "threadId", "exitCode", "failLines", "binSource", "unavailable"]);
-const CODEX_JOBS_TOP_KEYS = new Set(["root", "upper", "jobs"]);
+//   (第十九次 `codexJobs`(批 297)随批 313 删去:P 的跨模型格改由 reviewFacts.jobs 注入。)
 //   第十八次:`expectBlock`(批 285,D128④)——**断言键,不是注入通道**:正例原来只断言「命中一条」,不断言阻断级
 //     ⇒ 修法若落在 `blocking:false` 或一条到不了升阻断的分支上照样全绿(与 D126 同族)。写了 `expectBlock: true/false`
 //     的正例,命中那条的 `block` 必须与之相等;不写 ⇒ 不断言(旧夹具逐字不变)。只许写在 pos 里(反例零命中,无阻断级可断)。
@@ -266,10 +253,10 @@ const CODEX_JOBS_TOP_KEYS = new Set(["root", "upper", "jobs"]);
 //   BP-3~6(打断行、排队消息、被拦 Stop 的两种落盘形态)原来只能在 gate-ctx 自测里写,现在规则层也写得出。
 //   第十四次:`hookCheckout`(同日,同一批)——hook 所在 checkout 根。没它,「在 worktree 里开的会话改自己的闸文件」
 //     与「主树会话碰 worktree 里的闸副本」两种形态在夹具里分不开(路径都含 `.claude/worktrees/`)。
-//   第十三次:`headFacts`(2026-10-10 红队 a27628dd,P 的 HEAD 移动事实:「本轮提交带进了哪些文件」)——注入通道,不进 entries;
+//   (批 313 删:)第十三次:`headFacts`(2026-10-10 红队 a27628dd,P 的 HEAD 移动事实:「本轮提交带进了哪些文件」)——注入通道,不进 entries;
 //     夹具给 `{ root?, commits:[{files:[路径|{path,oldPath,status}], at?}], engineAnchorAt? }`,这里包成惰性函数交 ctx.headFacts。
 //     没它,「子代理在 worktree 改闸、父侧 merge 合回」「bashWriteTargets 不认的写法 + git add -A」这些形态在夹具里写不出来。
-//   第十二次:`diffFacts`(2026-10-10 批 257 条件 3,P 的 diff 分档事实)——注入通道,夹具给对象,这里包成惰性函数交 ctx.diffTier。
+//   (批 313 删:)第十二次:`diffFacts`(2026-10-10 批 257 条件 3,P 的 diff 分档事实)——注入通道,夹具给对象,这里包成惰性函数交 ctx.diffTier。
 //   第十一次:`debtFacts`(2026-09-12 批 202,DP 的部署欠账事实)——注入通道,不进 entries。
 //   第七次:`at`(ISO 时间 ⇒ 条目 `timestamp`)—— D107(191):P 的凭证池主路径按 `batchGoal.armedAt`
 //   切动作,而 gate-ctx 的 `at` 只从条目 `timestamp` 来;夹具不给时间戳 ⇒ 所有用例只走回退路径,
@@ -299,14 +286,6 @@ const mkEntries = (c) => {
     for (const k of Object.keys(g)) {
       if (!INSTALL_NAMES_KEYS.has(k)) throw new Error(`installNames 子键不认识:「${k}」—— 合法键:${[...INSTALL_NAMES_KEYS].join(", ")}`);
       if (!Array.isArray(g[k]) || g[k].some((s) => typeof s !== "string" || !s.trim())) throw new Error(`installNames.${k} 须是非空字符串数组:${JSON.stringify(g[k])} —— 形状不对会被静默归成空名单`);
-    }
-  }
-  if ("codexJobs" in c) {
-    const g = c.codexJobs;
-    if (!g || typeof g !== "object" || typeof g.root !== "string" || !Array.isArray(g.jobs)) throw new Error(`夹具 codexJobs 须是 { root: 串, upper?, jobs: [] }:${JSON.stringify(g)}`);
-    for (const k of Object.keys(g)) if (!CODEX_JOBS_TOP_KEYS.has(k)) throw new Error(`codexJobs 顶层键不认识:「${k}」—— 合法键:${[...CODEX_JOBS_TOP_KEYS].join(", ")}`);
-    for (const j of g.jobs) for (const k of Object.keys(j || {})) {
-      if (!CODEX_JOB_KEYS.has(k)) throw new Error(`codexJobs 记录子键不认识:「${k}」—— 合法键:${[...CODEX_JOB_KEYS].join(", ")}`);
     }
   }
   const blocks = [{ type: "text", text: c.text }];
@@ -456,17 +435,11 @@ const mkCtx = (c) => buildCtx(mkEntries(c), {
   // `toolRegisterPresent`(批 308 S1b G-2):仓里有没有工具登记表,注入通道;不写 ⇒ 不传 ⇒ G ① 原判
   ...("toolRegisterPresent" in c ? { toolRegisterPresent: c.toolRegisterPresent } : {}),
   ...("debtFacts" in c ? { debtFacts: c.debtFacts } : {}),
-  ...("diffFacts" in c ? { diffTier: () => c.diffFacts } : {}),
-  ...("headFacts" in c ? { headFacts: () => c.headFacts } : {}),
   // `resolveRev` = {ref: sha} 表,模拟 hook 实时路径的 `git rev-parse`(批 266,codex 266-r2 §1);表里没有 ⇒ null(解析失败)
   ...("resolveRev" in c ? { resolveRev: (r) => (Object.prototype.hasOwnProperty.call(c.resolveRev, r) ? c.resolveRev[r] : null) } : {}),
   ...("hookCheckout" in c ? { hookCheckout: c.hookCheckout } : {}),
-  // `pLedger` = P 的跨批持久账注入(2026-08-22 亲签)。与 batchGoal 同族:注入通道非动作。
-  ...("pLedger" in c ? { pLedger: c.pLedger } : {}),
-  // `gateTouched` = 批 279「修闸 tag」注入(true / false / null);不写 ⇒ 不传(P 保持旧判法)
-  ...("gateTouched" in c ? { gateTouched: c.gateTouched } : {}),
-  // `codexJobs` = 批 297 作业记录注入(取数方不按 since 预筛:窗口判据全在规则侧,夹具要能写出「早于窗口」的记录)
-  ...("codexJobs" in c ? { codexJobs: () => c.codexJobs } : {}),
+  // `reviewFacts` = 批 313 P 的判定事实注入(不写 ⇒ 不传 ⇒ P 只看本轮派单)
+  ...("reviewFacts" in c ? { reviewFacts: () => c.reviewFacts } : {}),
   // `installNames` = 批 305 安装方名单注入(不写 ⇒ 不传 ⇒ 两个空名单)
   ...("installNames" in c ? { installNames: c.installNames } : {}),
   // `prior` = [{text, write?, …}, …] ⇒ 拼成 assistant entries 交给 priorEntries。

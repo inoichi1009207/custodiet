@@ -59,6 +59,7 @@ import { readInstallConfig, parseInstallConfig, mergeInstallConfig, absentInstal
 import * as OB from "./lib/obligations.mjs";
 import { debtRowCells, debtRowParked, liveDebtRows } from "./lib/debt-schema.mjs";   // 批 301:切列一份实现
 import { planWriteChecks, applyWriteChecks, isWriteCheckType, withdrawnClears, transcriptDirs, projectDirName } from "./lib/write-checks.mjs";   // 批 301:写入类义务产生器(T / MF / J / M);批 305:转录目录的定位沿用它
+import { gatherReviewFacts, appendLedger as appendReviewLedger } from "./lib/gate-review.mjs";   // 批 313:规则 P 的指纹与到场记录(判定在 RULE_P._p.reviewVerdict)
 import * as RULER from "./lib/batch-ruler.mjs";   // 批 305:指令定位与主尺(从指令到关账人亲口说了几条话)
 export { debtRowCells, debtRowParked };
 const JOURNAL = path.join(".claude", ".batch-goal.jsonl");
@@ -1374,6 +1375,75 @@ function computeRuler(g) {
     return RULER.measureRuler({ instruction: ins, sids, dirs: transcriptDirsHere(), nowMs: Date.now() });
   } catch (e) { return { ok: false, why: `算的时候出错:${String(e && e.message || e).slice(0, 160)}` }; }
 }
+// ── 批 313:规则 P 的拒绝挪进关账(--clear 拒、--dry-check 报;判定唯一实现 = RULE_P._p.reviewVerdict)──────────────
+//   只读到场记录与 git(lib/gate-review.mjs gatherReviewFacts,mode=head:现值 = HEAD 那棵树的闸引擎指纹),**不读任何会话转录**。
+//   现值在已认可的指纹里(历次成功关账记下的基线;没有基线行时等于本批基点那棵树的指纹)⇒ 本批没改闸,不载入规则、不读作业记录,零开销。
+//   变了 ⇒ 载入规则 P 的判定:红队猎手 / 误拦猎手 / 跨模型三格都要落在现值上;缺 ⇒ 拒清 `review-missing`。
+//   跨模型通道不可用、没有替补 ⇒ 不拒,提示改派 grill 替补(软项,和改前一样不拦人)。判不了(git 都跑不起来)⇒ 不拒,照实说没查。
+//   出路(沿用批 309 那版的留痕出路,不新造台账):`hook-stop-closure.mjs --fp P "<为什么拦错了>"`——本批武装之后记的、没撤回的一笔
+//   P 误报 ⇒ 这道拒绝放行,结清行记下那一笔的 h(误报记账照旧在批次结清时交盲审)。走出路关账成功也照记基线。
+//   每次成功关账都在到场记录里记一行基线(不管这一批碰没碰闸),下一批就拿它比。
+const FP_LEDGER = path.join(".claude", ".gate-fp-ledger.jsonl");
+/** 本批武装之后记的、没被撤回的最后一笔 P 误报(纯函数,自测直接喂行)。没有 ⇒ null。 */
+export function reviewWaiver(g, rows) {
+  const since = Date.parse(String((g && g.armedAt) || ""));
+  if (!Number.isFinite(since)) return null;
+  const list = (rows || []).filter((r) => r && typeof r === "object");
+  const retracted = new Set(list.filter((r) => r.kind === "retraction" && r.id === "P" && typeof r.ref === "string").map((r) => r.ref));
+  const hit = list.filter((r) => r.kind === "claimed_fp" && r.id === "P" && typeof r.h === "string" && !retracted.has(r.h) && Date.parse(String(r.ts || "")) >= since);
+  return hit.length ? hit[hit.length - 1] : null;
+}
+function readFpRows() {
+  try { return fs.readFileSync(FP_LEDGER, "utf8").split("\n").map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; }
+}
+/** 零开销路径:不载入规则就能断定「本批没改闸」的那两种情形(与 RULE_P._p.reviewVerdict 的 unchanged 同一口径,自测逐条对账)。 */
+export function reviewUnchanged(facts) {
+  if (!facts || facts.error || !facts.current) return false;
+  const acc = Array.isArray(facts.accepted) ? facts.accepted : [];
+  return acc.includes(facts.current.fp) || (!acc.length && !!facts.base && facts.base.fp === facts.current.fp);
+}
+/** 关账侧的 P 判定:`{ v, facts, P }`。io 可注入(自测):gather(取数)、loadRules(载入规则)、dir、jobsDir。 */
+export async function reviewGate(g, io = {}) {
+  let facts;
+  try { facts = (io.gather || gatherReviewFacts)({ dir: io.dir || process.cwd(), mode: "head", batch: g, ...(io.jobsDir ? { jobsDir: io.jobsDir } : {}) }); }
+  catch (e) { facts = { error: `取数出错:${String(e && e.message || e).slice(0, 120)}` }; }
+  if (reviewUnchanged(facts)) return { v: { status: "unchanged", fp: facts.current.fp, notes: facts.ledgerError ? [`到场记录读不了(${facts.ledgerError}),按没有记录算`] : [] }, facts, P: null };
+  let P = null;
+  try {
+    const m = io.loadRules ? await io.loadRules() : await import(new URL("./lib/gate-rules.mjs", import.meta.url).href);
+    P = (m.RULES || []).find((r) => r.id === "P")?._p || null;
+  } catch (e) { return { v: { status: "unknown", why: `载入不了规则 P 的判定(${String(e && e.message || e).slice(0, 120)})`, notes: [] }, facts, P: null }; }
+  if (!P || typeof P.reviewVerdict !== "function") return { v: { status: "unknown", why: "本仓的规则 P 没有 reviewVerdict(闸版本对不上)", notes: [] }, facts, P: null };
+  return { v: P.reviewVerdict(facts), facts, P };
+}
+/** 拒绝 / 报告那段话(--clear 与 --dry-check 共用)。 */
+function printReview(rv, g, head) {
+  console.error(head);
+  console.error(`  现值指纹(HEAD 那棵树的闸引擎文件):${rv.v.fp}`);
+  for (const l of (rv.P ? rv.P.verdictLines(rv.v, { base: g && g.baseCommit }) : [])) console.error("  " + l);
+  console.error("  补完重跑 --clear(或先 --dry-check 看)。到场记录由收尾钩子在**回合结束时**写:缺的那一格的回件如果是本回合刚到的,不用重派、也不用记误报——让本回合正常结束,下一轮重跑 --clear。");
+  console.error("  认为这次拦错了(三方确实审过,只是没记进到场记录;或判据本身错了):`node --no-warnings scripts/hook-stop-closure.mjs --fp P \"<为什么拦错了>\"`,再重跑 --clear——" +
+    "本批武装之后记的那笔 P 误报会让这一项放行,结清行记下它;误报记账照旧在批次结清时交盲审。");
+}
+/** 不拒的那几种结论要说的话(提示;--clear 走 stderr、--dry-check 走 stdout)。 */
+function reviewNotes(rv, say) {
+  const v = rv.v;
+  if (v.status === "unknown") say(`提示:闸引擎审查这一项没查——${v.why}`);
+  if (v.status === "first") say(`提示:闸引擎审查——到场记录里还没有基线、本批也没有开批基点,按头一回放行;这次结清记下基线 ${v.fp}`);
+  if (v.status === "installed") say(`提示:闸引擎文件是安装器原样装入的(清单记的装入后指纹 == 现值、装入前指纹已认可),不要求三方审;这次结清记下基线 ${v.fp}`);
+  if (Array.isArray(v.soft) && v.soft.length && rv.P) for (const l of rv.P.verdictLines({ soft: v.soft, fp: v.fp })) say("提示:" + l);
+  if (v.cross === "sub") say("提示:跨模型那一格是 grill 同模型替补(codex 通道不可用),收尾报告须写明。");
+  for (const n of v.notes || []) say(`提示:(${n})`);
+}
+/** 成功关账后记一行基线(写不了只出声)。 */
+function recordBaseline(rv, g, via, waivedBy) {
+  const f = rv && rv.facts;
+  if (!f || f.error || !f.current || !f.ledger) return;
+  const w = appendReviewLedger(f.ledger, [{ v: 1, kind: "baseline", fp: f.current.fp, files: f.current.files, at: new Date().toISOString(),
+    batch: g && g.batch != null ? String(g.batch) : null, checkout: f.checkout || null, via, ...(waivedBy ? { waivedBy } : {}) }]);
+  if (!w.ok) console.error(`提示:到场记录写不了(${w.error}),这次的基线没记上——下一批会按本批基点比,可能多要一次审查`);
+}
+
 // ── 批 305:`--handoff`——交接文件从事实生成 ─────────────────────────────────────────────
 //   每一段只写查得到的事实(git、批状态、作业目录、转录、债表);任何一段拿不到 ⇒「取不到(原因)」,不留空、不编。
 //   不写任何叙述(「下一步做什么」之类),那是读它的会话自己的事。只读:除 `--out` 指定的那一个文件外不写任何东西。
@@ -1597,7 +1667,7 @@ const TEST_INSTALL_JSON = JSON.stringify({ format: "gate-install/v1", diary: "do
   loadBearingExtra: ["^docs/gate/AGENTS\\.md$", "^docs/laws/", "^docs/archive/laws-[^/]+/(?:collab|reporting|constitution-[\\w-]+)\\.md$", "^scripts/verify-prod\\.mjs$", "^docs/(?:constraint|tool)-register\\.md$"],
   deployScripts: ["deploy-prod.ps1"], privateRepos: ["app-private"] }, null, 2) + "\n";
 
-function selfTest() {
+async function selfTest() {   // 批 313:async(selfTest313 要 import 规则与收尾钩子)
   const cases = [];
   const t = (name, got, want) => {
     const ok = JSON.stringify(got) === JSON.stringify(want);
@@ -2023,6 +2093,7 @@ console.log(JSON.stringify(cmd === "create" ? { id: r.result.id } : r.result));
   }), [2, 0, 0, true, "309-D3", ["登记错了,不是决定", "纯调查无成果"], 0]);
   oblSelfTest(t, sandbox);
   selfTest305(t);
+  await selfTest313(t);
   // 批 305:开批列「误报率待修」时带上误报表的口径句(整表不印,口径句单独转出);没有待修行 ⇒ 不印口径句
   {
     const NOTE = "口径:只统计被申诉过的拦截,不是全部拦截的准确率;没人申诉的拦截不在这张表里。";
@@ -2749,6 +2820,250 @@ function fx305(baseMs = Date.now() - 6 * 3600_000) {
     TR: (id, text, min, x = {}) => U([{ type: "tool_result", tool_use_id: id, content: text }], min, { toolUseResult: { stdout: text }, ...x }),
   };
 }
+/// ── 批 313 自测:规则 P 的拒绝挪进关账(review-missing;判定零件的用例在 RULE_P.cases 与 hook-stop-closure 自测「313」各条)──
+//   沙盒仓里真跑 --arm / 提交 / --dry-check / --clear;到场记录与作业记录按真实形状手写(收尾钩子 / codex-run 会写的那样),
+//   系统临时目录指到沙盒里(作业记录不碰本机真作业目录)。每条拒绝都主动造一次,看拒因行、退出码与出路走不走得通。
+export async function selfTest313(t) {
+  const SID = "selftest-sess-0313-aaaa";
+  const ENG = "scripts/lib/gate-rules.mjs";
+  const { gateFingerprint, repoInfo, ledgerFile, appendLedger: app, readLedger: rl } = await import("./lib/gate-review.mjs");
+  const RP = (await import("./lib/gate-rules.mjs")).RULES.find((r) => r.id === "P")._p;
+  const HOOK = await import(new URL("./hook-stop-closure.mjs", import.meta.url).href);   // 收尾钩子的落账(工作树那条用例)
+  // 纯函数:零开销路径与规则判定同一口径;出路只认本批武装之后、没撤回的 P 误报
+  {
+    const cur = { fp: "a1b2c3d4e5f60718", files: {} };
+    const cases = [{ current: cur, accepted: ["a1b2c3d4e5f60718"] }, { current: cur, accepted: [], base: { fp: "a1b2c3d4e5f60718" } },
+      { current: cur, accepted: ["0000000000000000"] }, { current: cur, accepted: [], base: { fp: "0000000000000000" } }, { current: cur, accepted: [], noBase: true }, { error: "x" }];
+    t("313 零开销路径与 RULE_P._p.reviewVerdict 的 unchanged 逐条同口径", cases.map((f) => reviewUnchanged(f)), cases.map((f) => RP.reviewVerdict(f).status === "unchanged"));
+    let loaded = 0;
+    const rv = await reviewGate({}, { gather: () => cases[0], loadRules: async () => { loaded++; return { RULES: [] }; } });
+    t("313 零开销:现值在已认可的指纹里 ⇒ 不载入规则", [rv.v.status, loaded], ["unchanged", 0]);
+    const rv2 = await reviewGate({}, { gather: () => cases[2], loadRules: async () => { loaded++; return { RULES: [] }; } });
+    t("313 载入不了规则 P ⇒ unknown(不拒,照实说没查)", [rv2.v.status, loaded], ["unknown", 1]);
+    const g = { armedAt: "2026-11-28T08:00:00.000Z" };
+    const row = (o) => ({ kind: "claimed_fp", id: "P", h: "h-after-0001", ts: "2026-11-28T08:30:00.000Z", why: "三方在没登记的会话里审过", ...o });
+    t("313 出路:本批武装之后记的 P 误报 ⇒ 放行;武装之前 / 别的规则 / 已撤回 / 没开批 ⇒ 不放行",
+      [reviewWaiver(g, [row()])?.h, reviewWaiver(g, [row({ ts: "2026-11-28T07:59:00.000Z" })]), reviewWaiver(g, [row({ id: "K" })]),
+        reviewWaiver(g, [row(), { kind: "retraction", id: "P", ref: "h-after-0001" }]), reviewWaiver({}, [row()])], ["h-after-0001", null, null, null, null]);
+  }
+  // 沙盒:系统临时目录指进来(作业记录目录 = <TEMP>/codex-run-jobs)
+  const box = (fn) => box305((b) => {
+    const TMPD = path.join(b.tmp, "t"), JOBS = path.join(TMPD, "codex-run-jobs");
+    fs.mkdirSync(JOBS, { recursive: true });
+    const E = { CLAUDE_CODE_SESSION_ID: SID, TEMP: TMPD, TMP: TMPD };
+    const fp = (dir = b.repo) => gateFingerprint({ dir, rev: "HEAD" }).fp;
+    const ledger = () => ledgerFile(repoInfo(b.repo));
+    const review = (cell, f, tool = `toolu_${cell}_${f}`) => app(ledger(), [{ v: 1, kind: "review", cell, fp: f, at: new Date().toISOString(), origin: { tool }, by: "stop-hook" }]);
+    const job = (f, o = {}, top = b.repo) => fs.writeFileSync(path.join(JOBS, `J${Math.random().toString(36).slice(2, 8)}.json`), JSON.stringify({ id: "J313", state: "done", exitCode: 0,
+      threadId: "t-313", startedAt: new Date(Date.now() - 2000).toISOString(), resultAt: new Date(Date.now() - 1000).toISOString(), cwd: top, gateTop: top, gateFp: f, binSource: "path", ...o }));
+    const three = (f) => { review("bypass", f); review("falseblock", f); job(f); };
+    const clear = () => b.cli(E, "--clear", "--verdict", "1=达成");
+    const dry = () => b.cli(E, "--dry-check");
+    const arm = (n = "313") => b.cli(E, "--arm", n, "--cond", "甲");
+    const gate = (s) => { b.w(b.repo, ENG, `// ${s}\n`); b.commit(b.repo, s); };
+    return fn({ ...b, E, fp, ledger, review, job, three, clear, dry, arm, gate });
+  });
+  const baselines = (rows) => rows.filter((r) => r.kind === "baseline");
+  t("313 关账:头一回(没有基线行)、现值 == 本批基点 ⇒ 过;结清行 review.status=unchanged;记下一行基线", box(({ arm, w, repo, commit, clear, jrows, ledger, fp }) => {
+    arm(); w(repo, "src/app.txt", "biz\n"); commit(repo, "biz");
+    const c = clear(), rows = rl(ledger()).rows;
+    return [c.status, jrows().at(-1)?.review?.status, baselines(rows).length, baselines(rows)[0]?.fp === fp(), baselines(rows)[0]?.via];
+  }), [0, "unchanged", 1, true, "unchanged"]);
+  t("313 关账:改了闸、三格都在现值上 ⇒ --dry-check 过、--clear 过;基线记成 ok", box(({ arm, gate, three, fp, dry, clear, jrows, ledger }) => {
+    arm(); gate("改闸"); three(fp());
+    const d = dry(), c = clear();
+    return [d.status, c.status, jrows().at(-1)?.review?.status, baselines(rl(ledger()).rows).at(-1)?.via];
+  }), [0, 0, "ok", "ok"]);
+  t("313 关账:缺误拦猎手 ⇒ --dry-check 报 1 条未过、--clear 拒 review-missing,列出缺的格、变了的闸文件、指纹与补法;拒清痕迹在", box(({ arm, gate, review, job, fp, dry, clear, st }) => {
+    arm(); gate("改闸"); const f = fp(); review("bypass", f); job(f);
+    const d = dry(), c = clear();
+    return [d.status, /条未过/.test(d.stderr), /reason=review-missing/.test(d.stderr), c.status, /BATCH-GOAL-CLEAR-REFUSED batch=313 reason=review-missing/.test(c.stderr),
+      /缺:误拦猎手/.test(c.stderr), !/缺:[^\n]*红队猎手/.test(c.stderr), c.stderr.includes(ENG), c.stderr.includes(f), /gate-review\.mjs --gate-fp/.test(c.stderr),
+      c.stderr.includes(`--fp ${f}`), /--base/.test(c.stderr), /补完重跑 --clear/.test(c.stderr), /--fp P/.test(c.stderr), st().clearRefusedReason, st().cleared === true,
+      /回合结束时[^]*本回合刚到[^]*下一轮重跑 --clear/.test(c.stderr)];
+  }), [2, true, true, 2, true, true, true, true, true, true, true, true, true, true, "review-missing", false, true]);
+  t("313 关账:审完又改(记录绑的是改前那一版)⇒ 拒;在新指纹上补齐 ⇒ 过", box(({ arm, gate, three, fp, clear }) => {
+    arm(); gate("改闸一"); three(fp()); gate("改闸二");
+    const c1 = clear(); three(fp()); const c2 = clear();
+    return [c1.status, /reason=review-missing/.test(c1.stderr), /红队猎手[\s\S]*误拦猎手[\s\S]*跨模型/.test(c1.stderr.split("缺:")[1] || ""), c2.status];
+  }), [2, true, true, 0]);
+  t("313 关账:合并带进来的闸改动(只体现在 HEAD 内容变了,会话里没有任何写闸动作)⇒ 同样被管到", box(({ arm, g, repo, w, commit, clear }) => {
+    arm();
+    g(repo, "checkout", "-q", "-b", "side"); w(repo, ENG, "// 别处改的闸\n"); commit(repo, "side gate");
+    g(repo, "checkout", "-q", "-"); g(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side");
+    const c = clear();
+    return [c.status, /reason=review-missing/.test(c.stderr), c.stderr.includes(ENG)];
+  }), [2, true, true]);
+  t("313 关账:在工作树里审(收尾钩子从转录记到场、codex 在工作树里跑)、合并到主检出后在主检出关账 ⇒ 过", box(({ arm, g, repo, w, commit, clear, job, ledger, jrows }) => {
+    arm();
+    const WT = path.join(repo, ".claude", "worktrees", "b313x");   // 与本仓施工同一布局(.claude/ 在沙盒里被忽略)
+    g(repo, "worktree", "add", "-q", "-b", "b313x", WT);
+    w(WT, ENG, "// 工作树里改的闸\n"); commit(WT, "gate in wt");
+    const fw = gateFingerprint({ dir: WT }).fp;
+    // 收尾钩子(主会话的转录里派了两只猎手,派单带工作树的指纹,回件已到)⇒ 记进主检出的到场记录
+    const use = (id, type, prompt) => ({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_use", id, name: "Agent", input: { subagent_type: type, prompt } }] } });
+    const note = (id) => ({ type: "user", timestamp: new Date().toISOString(), message: { content: `<task-notification>\n<tool-use-id>${id}</tool-use-id>\n<status>completed</status>\n</task-notification>` } });
+    const base = String(g(repo, "rev-parse", "HEAD").stdout || "").trim();
+    const rr = HOOK.recordReviewArrivals([use("w1", "_gate-bypass-hunter", `红队 ${ENG} --fp ${fw}`), note("w1"), use("w2", "_gate-false-block-hunter", `回放 ${ENG} --base ${base} --fp ${fw}`), note("w2")],
+      SID, { info: repoInfo(WT) });
+    job(fw, {}, WT);
+    g(repo, "merge", "-q", "--ff-only", "b313x");
+    const c = clear();
+    return [rr.added, ledger() === ledgerFile(repoInfo(WT)), c.status, jrows().at(-1)?.review?.status];
+  }), [2, true, 0, "ok"]);
+  t("313 关账:跨模型通道不可用、没有替补 ⇒ 过并提示改派 grill(软项,和改前一样不拦人)", box(({ arm, gate, review, job, fp, clear, jrows }) => {
+    arm(); gate("改闸"); const f = fp();
+    review("bypass", f); review("falseblock", f); job(f, { state: "failed", exitCode: 1, unavailable: { reason: "quota" } });
+    const c1 = clear();
+    const r1 = [c1.status, /改派一个 grill 只读子代理替补/.test(c1.stderr), jrows().at(-1)?.review?.status];
+    return r1;
+  }), [0, true, "ok"]);
+  t("313 关账:跨模型通道不可用 + grill 替补 ⇒ 过,结清行记 cross=sub", box(({ arm, gate, review, job, fp, clear, jrows }) => {
+    arm(); gate("改闸"); const f = fp();
+    review("bypass", f); review("falseblock", f); review("crossSub", f); job(f, { state: "failed", exitCode: 1, unavailable: { reason: "429" } });
+    const c = clear();
+    return [c.status, jrows().at(-1)?.review?.cross, /同模型替补/.test(c.stderr)];
+  }), [0, "sub", true]);
+  t("313 关账:没发过跨模型(只有两只猎手)⇒ 拒,写明缺跨模型与怎么补", box(({ arm, gate, review, fp, clear }) => {
+    arm(); gate("改闸"); const f = fp(); review("bypass", f); review("falseblock", f);
+    const c = clear();
+    return [c.status, /reason=review-missing/.test(c.stderr), /缺:跨模型/.test(c.stderr), /codex-run\.mjs --task/.test(c.stderr)];
+  }), [2, true, true, true]);
+  t("313 关账:到场记录损坏(半行 / 乱码 / 是目录也不崩)⇒ 照判、出声", box(({ arm, gate, three, fp, clear, ledger }) => {
+    arm(); gate("改闸"); three(fp());
+    fs.appendFileSync(ledger(), '{"kind":"review","cell":"bypass","fp":"12\n乱码\n');
+    const c = clear();
+    return [c.status, /坏行/.test(c.stderr)];
+  }), [0, true]);
+  t("313 关账:到场记录路径读不了(被一个目录占着)⇒ 当没有记录,按缺拒,不崩", box(({ arm, gate, fp, clear, ledger }) => {
+    arm(); gate("改闸"); void fp();
+    fs.mkdirSync(ledger(), { recursive: true });
+    const c = clear();
+    return [c.status, /reason=review-missing/.test(c.stderr), /到场记录读不了/.test(c.stderr), /TypeError|at file:/.test(c.stderr)];
+  }), [2, true, true, false]);
+  // ── 批 314:原样装入只认安装器装入时记的两个指纹(gateFpBefore / gateFpAfter)──
+  //   这里按安装器的写法手写清单(装入前现算、写完闸文件后再现算;安装器那一侧的自测在 custodiet-init);判定在 RULE_P._p.installAccepted。
+  const ENG2 = "scripts/hook-stop-closure.mjs", OWN = "scripts/lib/gate-own.mjs";
+  const wtFp = (dir) => gateFingerprint({ dir }).fp;
+  /** 模拟一次安装:记装入前指纹 → 写闸文件 → 记装入后指纹 → 写清单(files 只列装进来的件,与安装器同)。o.after 可覆盖(写坏的清单)。 */
+  const install = (b, put, o = {}) => {
+    const before = wtFp(b.repo);
+    for (const [p, body] of Object.entries(put)) b.w(b.repo, p, body);
+    const after = wtFp(b.repo);
+    fs.mkdirSync(path.join(b.repo, ".claude"), { recursive: true });
+    const m = { name: "custodiet", sourceClean: o.sourceClean ?? true, files: Object.fromEntries(Object.keys(put).map((p) => [p, "0".repeat(64)])),
+      ...(o.noFp ? {} : { gateFpBefore: before, gateFpAfter: after }) };
+    b.w(b.repo, ".claude/custodiet-manifest.json", o.raw ?? JSON.stringify(m));
+    b.g(b.repo, "add", "-f", ".claude/custodiet-manifest.json");
+    return { before, after };
+  };
+  /** 先关一个与闸无关的批,让到场记录里有一行基线(现值 = 当时 HEAD)。 */
+  const settle = (b, n = "312") => { b.arm(n); b.w(b.repo, `src/${n}.txt`, "biz\n"); b.commit(b.repo, `biz ${n}`); return b.clear(); };
+  const seed = (b) => { b.w(b.repo, ENG, "// v1\n"); b.w(b.repo, ENG2, "// h1\n"); b.w(b.repo, OWN, "// 安装方自己的\n"); b.commit(b.repo, "gate v1"); };
+  t("314 ① 已认可状态上原样升级并提交 ⇒ 过,基线记成 installed(安装方自己的同名件不在清单文件列表里也过)", box((b) => {
+    seed(b); const c0 = settle(b);
+    b.arm(); install(b, { [ENG]: "// v2\n", [ENG2]: "// h2\n" }); b.commit(b.repo, "upgrade");
+    const c = b.clear();
+    return [c0.status, c.status, b.jrows().at(-1)?.review?.status, baselines(rl(b.ledger()).rows).at(-1)?.via];
+  }), [0, 0, "installed", "installed"]);
+  t("314 ② 升级后删掉一个装入的闸文件 ⇒ 要三方", box((b) => {
+    seed(b); settle(b);
+    b.arm(); install(b, { [ENG]: "// v2\n", [ENG2]: "// h2\n" }); fs.rmSync(path.join(b.repo, ENG2)); b.commit(b.repo, "upgrade-but-drop");
+    const c = b.clear();
+    return [c.status, /reason=review-missing/.test(c.stderr)];
+  }), [2, true]);
+  t("314 ③ 升级后又改了一个闸文件 ⇒ 要三方", box((b) => {
+    seed(b); settle(b);
+    b.arm(); install(b, { [ENG]: "// v2\n" }); b.w(b.repo, ENG, "// v2 + 手改\n"); b.commit(b.repo, "upgrade-then-edit");
+    return [b.clear().status];
+  }), [2]);
+  t("314 ④ 装之前树上有没审过的闸改动(装入前指纹不在已认可集合)⇒ 要三方", box((b) => {
+    seed(b); settle(b);
+    b.arm(); b.w(b.repo, OWN, "// 没审过的改动\n"); b.commit(b.repo, "unreviewed");
+    install(b, { [ENG]: "// v2\n" }); b.commit(b.repo, "upgrade");
+    const c = b.clear();
+    return [c.status, /reason=review-missing/.test(c.stderr), c.stderr.includes(OWN)];
+  }), [2, true, true]);
+  t("314 ⑤ 别的检出审过并关过账的改动合进来之后再升级(装入前指纹已认可,但不是本检出最近那条基线)⇒ 过", box((b) => {
+    seed(b); settle(b);
+    const WT = path.join(b.repo, ".claude", "worktrees", "w314");
+    b.g(b.repo, "worktree", "add", "-q", "-b", "w314", WT);
+    b.w(WT, OWN, "// 在工作树里改、审过\n"); b.commit(WT, "reviewed in wt");
+    const fw = wtFp(WT);
+    b.review("bypass", fw); b.review("falseblock", fw); b.job(fw, {}, WT);
+    const cw = b.cliAt(WT, b.E, "--arm", "313", "--cond", "甲");   // 工作树里关一个批(审过的那一版记成基线,checkout = 工作树)
+    const cw2 = b.cliAt(WT, b.E, "--clear", "--verdict", "1=达成");
+    b.g(b.repo, "merge", "-q", "--ff-only", "w314");
+    b.arm("315"); install(b, { [ENG]: "// v2\n" }); b.commit(b.repo, "upgrade");
+    const c = b.clear();
+    const bl = baselines(rl(b.ledger()).rows);
+    return [cw.status, cw2.status, bl.some((r) => r.fp === fw && r.checkout !== bl[0].checkout), c.status, b.jrows().at(-1)?.review?.status];
+  }), [0, 0, true, 0, "installed"]);
+  t("314 ⑥ 账本为空的头一回安装 ⇒ 过", box((b) => {
+    b.arm(); install(b, { [ENG]: "// v1\n", [ENG2]: "// h1\n" }); b.commit(b.repo, "first install");
+    const c = b.clear();
+    return [c.status, b.jrows().at(-1)?.review?.status];
+  }), [0, "installed"]);
+  t("314 ⑦ 清单没有两个指纹 / sourceClean 不为真 / 清单读不了 ⇒ 不算原样装入(要三方;读不了时出声)", box((b) => {
+    seed(b); settle(b);
+    b.arm(); install(b, { [ENG]: "// v2\n" }, { noFp: true }); b.commit(b.repo, "old installer");
+    const c1 = b.clear();
+    install(b, { [ENG]: "// v3\n" }, { sourceClean: false }); b.commit(b.repo, "dirty source");
+    const c2 = b.clear();
+    install(b, { [ENG]: "// v4\n" }, { raw: "{ 坏的" }); b.commit(b.repo, "broken manifest");
+    const c3 = b.clear();
+    return [c1.status, c2.status, c3.status, /安装清单读不了/.test(c3.stderr)];
+  }), [2, 2, 2, true]);
+  t("314 ⑧ 钩子侧(工作树)与关账侧(HEAD)对同一状态判词一致:升级提交后两边都是 installed;装完又改没提交 ⇒ 钩子侧已不认", box((b) => {
+    seed(b); settle(b);
+    b.arm(); install(b, { [ENG]: "// v2\n" }); b.commit(b.repo, "upgrade");
+    const g0 = JSON.parse(fs.readFileSync(path.join(b.repo, ".claude", ".batch-goal.json"), "utf8"));
+    const v = (mode) => RP.reviewVerdict(gatherReviewFacts({ dir: b.repo, mode, batch: g0, jobsDir: path.join(b.tmp, "t", "codex-run-jobs") })).status;
+    const both = [v("worktree"), v("head")];
+    b.w(b.repo, ENG, "// v2 改了没提交\n");
+    return [...both, v("worktree"), v("head")];
+  }), ["installed", "installed", "missing", "installed"]);
+  // 批 314 r1(红队 R3-1):到场记录读不了 ≠ 账本为空;空账时装入前指纹须等于本批基点那棵树的
+  t("314 r1 到场记录读不了 + 清单两腿都对 ⇒ 要三方并出声;钩子侧与关账侧一致", box((b) => {
+    b.arm();
+    fs.mkdirSync(b.ledger(), { recursive: true });   // 到场记录的位置被一个目录占着 ⇒ 读不了
+    install(b, { [ENG]: "// v1\n" }); b.commit(b.repo, "install");
+    const c = b.clear();
+    const g0 = JSON.parse(fs.readFileSync(path.join(b.repo, ".claude", ".batch-goal.json"), "utf8"));
+    const v = (mode) => RP.reviewVerdict(gatherReviewFacts({ dir: b.repo, mode, batch: g0, jobsDir: path.join(b.tmp, "t", "codex-run-jobs") })).status;
+    return [c.status, /reason=review-missing/.test(c.stderr), /到场记录读不了/.test(c.stderr), v("worktree"), v("head")];
+  }), [2, true, true, "missing", "missing"]);
+  t("314 r1 空账 + 开批后先改闸再升级(装入前 != 本批基点指纹)⇒ 要三方;钩子侧与关账侧一致", box((b) => {
+    b.arm(); b.w(b.repo, OWN, "// 开批后先改的闸\n"); b.commit(b.repo, "unreviewed");
+    install(b, { [ENG]: "// v1\n" }); b.commit(b.repo, "install");
+    const c = b.clear();
+    const g0 = JSON.parse(fs.readFileSync(path.join(b.repo, ".claude", ".batch-goal.json"), "utf8"));
+    const v = (mode) => RP.reviewVerdict(gatherReviewFacts({ dir: b.repo, mode, batch: g0, jobsDir: path.join(b.tmp, "t", "codex-run-jobs") })).status;
+    return [c.status, /reason=review-missing/.test(c.stderr), v("worktree"), v("head")];
+  }), [2, true, "missing", "missing"]);
+  t("313 出路走得通:欠审被拒后照提示记一笔 P 误报 ⇒ 重跑 --clear 放行,结清行记下那一笔的 h,基线记成 waived", box(({ arm, gate, clear, jrows, env, E, repo, ledger }) => {
+    arm(); gate("改闸");
+    const c1 = clear();
+    const hookScript = path.join(path.dirname(fileURLToPath(import.meta.url)), "hook-stop-closure.mjs");
+    const fpr = spawnSync(process.execPath, ["--no-warnings", hookScript, "--fp", "P", "三方在没登记的会话里审过"], { cwd: repo, encoding: "utf8", env: { ...env, ...E }, windowsHide: true, timeout: 60_000 });
+    const c2 = clear();
+    const er = jrows().at(-1)?.review;
+    return [c1.status, fpr.status, c2.status, /按本批记的 P 误报放行/.test(c2.stderr), er?.status, typeof er?.waivedBy === "string" && er.waivedBy.length > 6, baselines(rl(ledger()).rows).at(-1)?.via];
+  }), [2, 0, 0, true, "missing", true, "waived"]);
+  t("313 关账:基线之后下一批没改闸 ⇒ 直接过、零开销(拿上一批的基线比;作业目录里放一份坏记录也不出声)", box(({ arm, gate, three, fp, clear, w, repo, commit, jrows, tmp }) => {
+    arm(); gate("改闸"); three(fp()); const c1 = clear();
+    fs.writeFileSync(path.join(tmp, "t", "codex-run-jobs", "bad.json"), "{");
+    arm("314"); w(repo, "src/app.txt", "biz\n"); commit(repo, "biz"); const c2 = clear();
+    return [c1.status, c2.status, jrows().at(-1)?.review?.status];
+  }), [0, 0, "unchanged"]);
+  t("313 --dry-check 与 --clear 判词一致(同一个判定:缺 ⇒ 都不过;齐 ⇒ 都过)", box(({ arm, gate, three, fp, dry, clear }) => {
+    arm(); gate("改闸");
+    const d1 = dry(), c1 = clear();
+    three(fp());
+    const d2 = dry(), c2 = clear();
+    return [d1.status, c1.status, /review-missing/.test(d1.stderr) && /review-missing/.test(c1.stderr), d2.status, c2.status];
+  }), [2, 2, true, 0, 0]);
+}
 export function selfTest305(t) {
   const SID = "selftest-sess-0305-aaaa", SIDE = { CLAUDE_CODE_SESSION_ID: SID };
   // ── ① 开批记指令 / 终点线 / 上限 ──
@@ -3098,7 +3413,7 @@ const verifyChainOk = (f) => { try { return verifyFileChain(f).ok; } catch { ret
 const IS_MAIN = !!process.argv[1] &&
   import.meta.url.endsWith(process.argv[1].split(/[\\/]/).pop());
 const argv = IS_MAIN ? process.argv.slice(2) : ["--imported-noop"];
-if (argv.includes("--self-test")) process.exit(selfTest());
+if (argv.includes("--self-test")) process.exit(await selfTest());
 { const modes = ["--arm", "--status", "--dry-check", "--clear", "--history", "--decision", "--outcome", "--withdraw", "--settle", "--repair-obligations", "--context", "--ruler", "--handoff"].filter((m) => argv.includes(m));
   if (modes.length > 1) { console.error(`一次只能一个模式,得到:${modes.join(" ")}`); process.exit(2); } }
 
@@ -3202,6 +3517,19 @@ if (argv.includes("--clear")) {
       console.error("出路:本批的改动先提交再 --clear。**不是本批做的改动(可能是用户自己的)不得撤销、不得丢弃**——停下告诉用户,由用户决定。");
       process.exit(2);
     }
+    // 批 313:规则 P 的拒绝挪到这里(判定与收尾钩子同一个函数,这里看 HEAD;零开销路径与出路见 reviewGate 头注)。放在义务账求值之前:拒了不留义务账写入。
+    const rv = await reviewGate(prev);
+    let reviewWaived = null;
+    if (rv.v.status === "missing") {
+      reviewWaived = reviewWaiver(prev, readFpRows());
+      if (!reviewWaived) {
+        refuse("review-missing");
+        console.error(`BATCH-GOAL-CLEAR-REFUSED batch=${prev.batch} reason=review-missing`);
+        printReview(rv, prev, "拒绝结清:本批改了闸引擎文件,红队猎手 / 误拦猎手 / 跨模型三方没在现值指纹上审齐(规则 P;判定与收尾钩子同一个函数,只是换到关账这一步问)。");
+        process.exit(2);
+      }
+      console.error(`提示:闸引擎审查没审齐(缺 ${(rv.v.missing || []).join("、")}),按本批记的 P 误报放行(${String(reviewWaived.h).slice(0, 8)} ${String(reviewWaived.why || "").slice(0, 80)});收尾报告须写明。`);
+    } else reviewNotes(rv, (l) => console.error(l));
     // 批 256:登记过的决定要有 ADR、登记过的成果要有日记行——写入 cleared 之前查,缺 ⇒ 拒清并给模板。
     // 批 298:判据照旧是 obligationCheck(同一份判定),但对象是「批状态 ∪ 义务账里本批的记录」;结论写回义务账,
     //   拒不拒按义务账里本批名下的记录定(带进来的、产生器建的都在内);转欠账且已提交的不再挡。
@@ -3292,8 +3620,13 @@ if (argv.includes("--clear")) {
       decisions: prev?.decisions ?? null, outcomes: prev?.outcomes ?? null, withdrawn: prev?.withdrawn ?? null,
       obligations: { cleared: oblCleared.length, settled: oblSettled, head: evalOut.head ?? null, version: evalOut.version },
       ...(evalOut.head ? { oblHead: { h: evalOut.head, version: evalOut.version } } : {}),
-      ...(verdicts ? { verdicts } : {}) };
+      ...(verdicts ? { verdicts } : {}),
+      // 批 313:关账侧 P 判定的结论进结清行(放行靠误报记账的,记下那一笔的 h)
+      review: { status: rv.v.status, ...(rv.v.fp ? { fp: rv.v.fp } : {}), ...(Array.isArray(rv.v.missing) && rv.v.missing.length ? { missing: rv.v.missing } : {}),
+        ...(rv.v.cross ? { cross: rv.v.cross } : {}), ...(reviewWaived ? { waivedBy: reviewWaived.h } : {}) } };
     journal("clear", clearRow);
+    // 批 313:每次成功关账记一行基线(不管这一批碰没碰闸);走出路放行的也记
+    recordBaseline(rv, prev, reviewWaived ? "waived" : rv.v.status, reviewWaived ? reviewWaived.h : null);
     console.log(`义务:已清 ${oblCleared.length} 条;转欠账 ${oblSettled.length} 条${oblSettled.length ? `(${oblSettled.map((s) => `${s.debtId} ≤${s.expiry}`).join("、")};到期未结会在开批时回到开着)` : ""}`);
     // ⚠️ **批号要留在状态文件里**(2026-08-20,grill:edge-cases E6)。
     //   闸判「这次关账是真的」靠台账末行,但  的 catch 会把写失败整个吞掉
@@ -3890,9 +4223,22 @@ if (argv.includes("--dry-check")) {
   const g = load();
   if (!g || g.cleared || !Array.isArray(g.conditions)) { console.log("未武装或已结清,无判据可跑"); process.exit(0); }
   if ((g.checks || []).length && !checksMatchJournal(g, lastArmRow(g.batch))) { console.error("状态文件里的判据与武装时的台账不一致,拒跑"); process.exit(2); }
+  // 批 313:关账侧的 P 判定在这里也报(同一个判定;发车脚本的验收硬门跑的是 --dry-check,在并回基分支之前)。
+  //   欠审 ⇒ 退出 2,stderr 带「1 条未过」(发车脚本当一次验收不过,回修补得上);走出路的 / 软项 / 判不了 ⇒ 不拦,只提示。
+  const rv = await reviewGate(g);
+  const rvWaived = rv.v.status === "missing" ? reviewWaiver(g, readFpRows()) : null;
+  const rvBad = rv.v.status === "missing" && !rvWaived;
+  const rvReport = () => {
+    if (rvBad) {
+      console.error("BATCH-GOAL-DRY-CHECK reason=review-missing");
+      printReview(rv, g, `批 ${g.batch}:关账前还有 1 条未过——本批改了闸引擎文件,三方没在现值指纹上审齐(规则 P;--clear 会以 review-missing 拒)。`);
+    } else if (rvWaived) console.log(`提示:闸引擎审查没审齐,按本批记的 P 误报放行(${String(rvWaived.h).slice(0, 8)});收尾报告须写明。`);
+    else reviewNotes(rv, (l) => console.log(l));
+  };
   const fails = runChecks(g); const n = (g.checks || []).length;
-  if (!n) { console.log(`批 ${g.batch}:${g.conditions.length} 条条件均无可执行判据`); process.exit(0); }
-  if (fails.length) { console.error(`批 ${g.batch}:${n} 条判据,${fails.length} 条未过`); printCheckFails(fails, g); process.exit(2); }
+  if (!n) { rvReport(); if (rvBad) process.exit(2); console.log(`批 ${g.batch}:${g.conditions.length} 条条件均无可执行判据`); process.exit(0); }
+  if (fails.length) { console.error(`批 ${g.batch}:${n} 条判据,${fails.length} 条未过`); printCheckFails(fails, g); rvReport(); process.exit(2); }
+  rvReport(); if (rvBad) process.exit(2);
   console.log(`批 ${g.batch}:${n} 条可执行判据全过`); process.exit(0);
 }
 

@@ -659,25 +659,13 @@ export function buildCtx(entries, extra = {}) {
      *  再判「是不是 worktree / 暂存树下的闸副本」——否则在 worktree 里开的会话,自己的闸文件路径里就带 `.claude/worktrees/`,
      *  会被当成别人的副本(红队 a27628dd 口径的反面)。未注入 ⇒ null(按整条路径判)。 */
     hookCheckout,
-    /** P 的跨批持久计数(2026-08-22 用户亲签「改吧」)。三态与 batchGoal 同构:
-     *  `undefined`=通道没接(夹具/旧路径 ⇒ 规则退回窗口式计账);
-     *  `null`=接了、账不存在(首跑 ⇒ 计 0,宽限期);对象={carriers:自上轮三通道后累计承重提交数}。
-     *  规则不自读磁盘(K 的教训),hook 读一次注入、跑完落账。
-     *  `shas`(红队 a2a9f58b BP-1,2026-10-10):已记过账的提交 sha。计数改从 git 事实取后,P 欠着时基点不推进 ⇒
-     *  同一批提交会在下一次 Stop 再出现;按 sha 去重,一笔提交只计一次。缺/坏 ⇒ 空数组(只会多计,方向偏严)。 */
-    pLedger: extra.pLedger === undefined ? undefined
-      : (extra.pLedger && typeof extra.pLedger === "object"
-        ? { carriers: Number.isFinite(+extra.pLedger.carriers) ? Math.max(0, Math.floor(+extra.pLedger.carriers)) : 0,
-            // 聚合项的去重键是范围 `agg:<基点sha>..<HEAD sha>`(codex 257-p-agg-r1 断言 2),与普通提交 sha 同表
-            shas: Array.isArray(extra.pLedger.shas) ? extra.pLedger.shas.filter((s) => typeof s === "string" && /^(agg:[0-9a-f]{40,64}\.\.)?[0-9a-f]{40,64}$/i.test(s)).slice(-400) : [],
-            // 批 278(D173③):两猎手覆盖过的改闸提交 sha(只收普通 sha,不收聚合键);缺/坏 ⇒ 空数组(不认任何 ⇒ 照旧要猎手,偏严)
-            hunted: Array.isArray(extra.pLedger.hunted) ? extra.pLedger.hunted.filter((s) => typeof s === "string" && /^[0-9a-f]{40,64}$/i.test(s)).slice(-400) : [],
-            // 批 297 r2:本会话上次 P 账结清(三通道齐、清零)的时刻 → ms;P 跨模型格在本批没武装时拿它当作业记录下界。缺 / 坏 ⇒ null
-            settledAt: (() => { const t = Date.parse(String(extra.pLedger.settledAt ?? "")); return Number.isFinite(t) ? t : null; })() }
-        : null),
-    /** 批 279:本会话「修闸 tag」(PreToolUse 按动作记的 `.claude/.gate-touch.jsonl`,见 lib/gate-touch.mjs)。
-     *  三态:undefined=通道没接(夹具 / 回放 ⇒ P 保持旧判法);true / false=账里有 / 没有本会话;null=账读不了(P 按碰过算)。 */
-    gateTouched: extra.gateTouched === undefined ? undefined : (extra.gateTouched === true || extra.gateTouched === false ? extra.gateTouched : null),
+    /** 批 313:P 的判定事实(lib/gate-review.mjs 的 gatherReviewFacts,收尾钩子拿工作树现状算)。惰性、只调一次、抛错 ⇒ null。
+     *  三态:undefined = 没接(夹具没给 / 回放 / 自测进程)⇒ P 只看本轮派单;函数返回 null 或 { error } ⇒ 取不到(P 不提示)。
+     *  原 pLedger / gateTouched / headFacts / diffTier / codexJobs 五条 P 专用通道随 P 的事后重建一起删去。 */
+    reviewFacts: typeof extra.reviewFacts === "function" ? (() => {
+      let done = false, v = null;
+      return () => { if (!done) { done = true; try { v = extra.reviewFacts(); } catch { v = null; } } return v; };
+    })() : undefined,
     bgTasks: Array.isArray(extra.bgTasks) ? extra.bgTasks : null,
     /** 批 308 S1b G-2:本仓有没有工具登记表(`docs/tool-register.md`)。hook 实时路径注入 true / false;
      *  没注入(夹具、自测、回放)⇒ undefined ⇒ G ① 原判。 */
@@ -688,7 +676,7 @@ export function buildCtx(entries, extra = {}) {
       ? Object.freeze(extra.repoCheckouts.filter((r) => typeof r === "string" && r).map((r) => r.replace(/\\/g, "/").replace(/\/+$/, "")))
       : null,
     /** 部署欠账事实(DP 项,2026-09-12 批 202):`{lastPushTs, pushRef, lastProbeTs}`,由 hook 经
-     *  `lib/debt-facts.mjs` 读一次注入(reflog 最后一次 `update by push` vs 欠账探针标记)。三态同 pLedger:
+     *  `lib/debt-facts.mjs` 读一次注入(reflog 最后一次 `update by push` vs 欠账探针标记)。三态:
      *  undefined=通道没接(夹具/离线回放 ⇒ DP 退回命令解析判法)/ null=接了但读取故障(同样退回)/ 对象=事实。 */
     debtFacts: extra.debtFacts === undefined ? undefined
       : (extra.debtFacts && typeof extra.debtFacts === "object"
@@ -698,93 +686,8 @@ export function buildCtx(entries, extra = {}) {
           lastProbeTs: Number.isFinite(+extra.debtFacts.lastProbeTs) && extra.debtFacts.lastProbeTs !== null ? +extra.debtFacts.lastProbeTs : null,
         }
         : null),
-    /** 承重面改动的 diff 事实(P 项分档,批 257 条件 3):惰性函数,只在 P 要判档时才调(要跑 git);
-     *  返回 `{ files:[{path,status,old,new}] }` 或 null(取不到)。未接(夹具/离线回放)⇒ undefined ⇒ P 不分档。
-     *  只调一次,结果缓存。 */
-    diffTier: typeof extra.diffTier === "function" ? (() => {
-      let done = false, v = null;
-      return () => { if (!done) { done = true; try { v = extra.diffTier(); } catch { v = null; } } return v; };
-    })() : undefined,
-    /** **本仓 HEAD 移动事实**(P 项,红队 a27628dd BP-1/2/3/5/7):自本会话上次 P 结清以来,HEAD 上**被带进来**的提交
-     *  (首父链;merge 取对第一父的改动)及各自改动文件,由 hook 在实时路径读(`readHeadFacts`)。惰性、只调一次。
-     *  三态:undefined=通道没接(夹具/离线回放 ⇒ P 回退命令语法判据)/ 函数返回 null=接了但取不到(同样回退,fail-closed)/
-     *  对象 `{ root, commits:[{sha, at, files:[{path, oldPath, status}]}], engineAnchorAt }`。
-     *  `engineAnchorAt`=比本次范围**更早**的最后一次带闸引擎改动的提交时刻(ms;P 的红队凭证切点)。
-     *  形状不对 ⇒ null(不透传任意结构)。 */
-    // 批 266(codex 266-r2 §1):把 rev 解析成 sha(hook 实时路径注入 `git rev-parse`);P 拿它核误拦猎手 `--base` 是否早于本批改闸
+    // 批 266(codex 266-r2 §1):把 rev 解析成 sha(hook 实时路径注入 `git rev-parse`);P 拿它核误拦猎手派单里的 `--base` 解不解得出
     resolveRev: typeof extra.resolveRev === "function" ? extra.resolveRev : undefined,
-    /** 批 297(D203):codex-run 作业记录(P 的跨模型格取证面)。惰性 `(since) => { root, jobs } | null`,按 since 缓存。
-     *  三态:undefined=没接(夹具 / 自测 / 回放 ⇒ P 该格只剩 MCP 通路)/ 返回 null=接了但取不到或形状不对 / 对象。
-     *  只交出判据要的字段:startedAt→ms、cwd 斜杠归一、threadId / state 只收字符串、exitCode 只收有限数、
-     *  resultBytes(取数方 stat 结果件得到)只收非负有限数;单条记录形状不对 ⇒ 剔掉,不透传任意结构。取数抛错 ⇒ null。 */
-    codexJobs: typeof extra.codexJobs === "function" ? (() => {
-      const memo = new Map();
-      const str = (x) => (typeof x === "string" ? x : null);
-      const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
-      const ms = (x) => { const t = typeof x === "number" ? x : (typeof x === "string" && x ? Date.parse(x) : NaN); return Number.isFinite(t) ? t : null; };
-      const path = (x) => (str(x) === null || !x ? null : x.replace(/\\/g, "/"));
-      // r2:startedAt / endedAt / resultAt → ms(上下界与「写过结果件」三条腿);top = 取数方找到的 cwd 所在 git 顶层(归属腿);
-      //   failLines = 取数方从该作业日志抽出的失败行(不可用出路;只收字符串、每行截 400、至多 40 行)
-      // 批 302(D205):failLines(日志尾窗解析)撤掉;改收 codex-run 从完整事件流写的结构化字段——
-      //   binSource ∈ env / vendor / path(其余 ⇒ null = 旧记录);unavailable = { reason } 只收 reason 字符串(其余丢弃)。
-      const one = (j) => {
-        if (!j || typeof j !== "object") return null;
-        const un = j.unavailable && typeof j.unavailable === "object" && typeof j.unavailable.reason === "string" && j.unavailable.reason ? { reason: j.unavailable.reason } : null;
-        return { id: str(j.id), state: str(j.state), startedAt: ms(j.startedAt), endedAt: ms(j.endedAt), resultAt: ms(j.resultAt),
-          cwd: path(j.cwd), top: path(j.top), threadId: str(j.threadId), exitCode: num(j.exitCode),
-          binSource: ["env", "vendor", "path"].includes(j.binSource) ? j.binSource : null, unavailable: un };
-      };
-      return (since) => {
-        const k = Number.isFinite(since) ? since : null;
-        if (memo.has(k)) return memo.get(k);
-        let v = null;
-        try {
-          const g = extra.codexJobs(k);
-          if (g && typeof g === "object" && typeof g.root === "string" && g.root && Array.isArray(g.jobs)) {
-            // upper(r2):实时 = Stop 此刻,离线 = 本轮结束;取不到 ⇒ null(P 一条都不认)
-            v = { root: g.root.replace(/\\/g, "/"), upper: ms(g.upper), jobs: g.jobs.map(one).filter(Boolean) };
-          }
-        } catch { v = null; }
-        memo.set(k, v);
-        return v;
-      };
-    })() : undefined,
-    headFacts: typeof extra.headFacts === "function" ? (() => {
-      let done = false, v = null;
-      const ms = (x) => (typeof x === "number" ? (Number.isFinite(x) ? x : null) : (x == null ? null : (Number.isFinite(Date.parse(String(x))) ? Date.parse(String(x)) : null)));
-      const norm = (f) => {
-        if (!f || typeof f !== "object" || !Array.isArray(f.commits)) return null;
-        const commits = [];
-        for (const c of f.commits) {
-          if (!c || typeof c !== "object" || !Array.isArray(c.files)) return null;
-          const files = [];
-          for (const x of c.files) {
-            if (typeof x === "string") files.push({ path: x.replace(/\\/g, "/"), oldPath: null, status: "M" });
-            else if (x && typeof x.path === "string") files.push({ path: x.path.replace(/\\/g, "/"), oldPath: typeof x.oldPath === "string" ? x.oldPath.replace(/\\/g, "/") : null, status: String(x.status || "M") });
-            else return null;
-          }
-          // a2a9f58b BP-8:合回提交的分支名(`branches`,hook 侧取自第二父的分支指针与 merge 提交标题)与父提交;
-          //   夹具不给 ⇒ 不加键(P 退回命令面 `git merge <分支>` 取分支名)。
-          const strs = (a) => (Array.isArray(a) ? a.filter((s) => typeof s === "string" && s) : undefined);
-          commits.push({ sha: typeof c.sha === "string" ? c.sha : null, at: ms(c.at), files,
-            ...(strs(c.parents) ? { parents: strs(c.parents) } : {}),
-            ...(strs(c.branches) ? { branches: strs(c.branches) } : {}),
-            // 红队 a9af71da BP-1:范围超 CAP 时 hook 给的聚合项(整段范围当一笔;`count`=范围内首父链提交数,P 按它计账)。
-            //   `count` 不是正整数 ⇒ null(P 侧按 61 计——61 是下界,不保证多计:实际 75 笔取不到总数时计 61;
-            //   仍远超宽限门槛 5,方向上照拦,codex 257-p-agg-r1「没问到」①)。
-            ...(c.aggregated === true ? { aggregated: true, count: Number.isInteger(c.count) && c.count > 0 ? c.count : null } : {}),
-            // 批 266:hook 侧核过「该提交里的闸引擎文件与安装清单逐个一致」(原样装入 / 升级的发布件)⇒ P 的 D11 不要红队。只收 true。
-            ...(c.vendoredEngine === true ? { vendoredEngine: true } : {}) });
-        }
-        // a2a9f58b BP-6:`head` = 读事实那一刻的 HEAD,hook 推进基点时用它(不再重新 rev-parse)。
-        // `base`(codex 257-p-agg-r1 断言 2):聚合项按「基点..HEAD」范围去重,不按 HEAD sha 单独去重。
-        return { root: typeof f.root === "string" ? f.root : null, head: typeof f.head === "string" ? f.head : null,
-          // 只收全长 sha(40–64 位十六进制):短 sha / 别的串 ⇒ null ⇒ tally 不去重(偏严)——同一提交的短长两形会算成两个范围键(ad3e4f93 附二)
-          base: typeof f.base === "string" && /^[0-9a-f]{40,64}$/i.test(f.base) ? f.base : null,
-          commits, engineAnchorAt: ms(f.engineAnchorAt) };
-      };
-      return () => { if (!done) { done = true; try { v = norm(extra.headFacts()); } catch { v = null; } } return v; };
-    })() : undefined,
     /** 便捷谓词。规则应当优先用这些,而不是自己写正则去扫 `text`。 */
     didCommit: () => commits.length > 0,
     wroteAny: (re) => writes.some((p) => re.test(p)),
@@ -858,51 +761,15 @@ export function selfTest() {
     chk("285 D107:非法时间串 ⇒ null", atOf("不是时间"), null);
     chk("285 D107:没有 timestamp ⇒ null(夹具 / 回退路径)", atOf(undefined), null);
   }
-  // ad3e4f93 附二:headFacts.base 只收全长 sha(短 sha ⇒ null ⇒ tally 不去重)
-  chk("ad3e4f93:headFacts base 短 sha ⇒ null", buildCtx([A([txt("x")])], { headFacts: () => ({ base: "abc1234", commits: [] }) }).headFacts().base, null);
-  chk("ad3e4f93:headFacts base 全长 ⇒ 透传", buildCtx([A([txt("x")])], { headFacts: () => ({ base: "b".repeat(40), commits: [] }) }).headFacts().base, "b".repeat(40));
-  // 批 266:vendoredEngine 只收 true(字符串 "true"、1 等一律不透传 ⇒ 照旧要红队)
-  chk("266:headFacts vendoredEngine:true ⇒ 透传", buildCtx([A([txt("x")])], { headFacts: () => ({ commits: [{ vendoredEngine: true, files: ["scripts/lib/gate-rules.mjs"] }] }) }).headFacts().commits[0].vendoredEngine, true);
-  chk("266:headFacts vendoredEngine 非 true ⇒ 不透传", buildCtx([A([txt("x")])], { headFacts: () => ({ commits: [{ vendoredEngine: "true", files: ["scripts/lib/gate-rules.mjs"] }] }) }).headFacts().commits[0].vendoredEngine, undefined);
-  // headFacts 通道三态与形状校验
-  const hf = (v) => buildCtx([A([txt("x")])], v === undefined ? {} : { headFacts: () => v }).headFacts;
-  chk("headFacts 未接 ⇒ undefined", hf(undefined), undefined);
-  chk("headFacts 取不到 ⇒ null", hf(null)(), null);
-  chk("headFacts 形状不对 ⇒ null", hf({ commits: [{ files: [3] }] })(), null);
-  chk("headFacts 字符串文件归一", JSON.stringify(hf({ commits: [{ files: ["scripts\\lib\\gate-rules.mjs"], at: "2026-10-10T00:00:00Z" }] })().commits[0]),
-    JSON.stringify({ sha: null, at: Date.parse("2026-10-10T00:00:00Z"), files: [{ path: "scripts/lib/gate-rules.mjs", oldPath: null, status: "M" }] }));
-  // a2a9f58b BP-6/BP-8:head 与合回分支名透传;BP-1:账带已计 sha
-  const hf2 = hf({ head: "a".repeat(40), commits: [{ files: [], parents: ["b".repeat(40), "c".repeat(40)], branches: ["worktree-agent-b", 3] }] })();
-  chk("headFacts 透传 head", hf2.head, "a".repeat(40));
-  chk("headFacts 透传 parents / branches(非字符串剔除)", JSON.stringify([hf2.commits[0].parents.length, hf2.commits[0].branches]), JSON.stringify([2, ["worktree-agent-b"]]));
-  const pl = (v) => buildCtx([A([txt("x")])], { pLedger: v }).pLedger;
-  chk("pLedger.shas 只留合法 sha", JSON.stringify(pl({ carriers: 2, shas: ["d".repeat(40), "HEAD", 5] }).shas), JSON.stringify(["d".repeat(40)]));
-  chk("pLedger 缺 shas ⇒ 空数组", JSON.stringify(pl({ carriers: 1 }).shas), "[]");
-  // 批 297(D203):codexJobs 通道三态与归一
-  const cj = (v) => buildCtx([A([txt("x")])], v === undefined ? {} : { codexJobs: v }).codexJobs;
-  chk("297:codexJobs 未接 ⇒ undefined", cj(undefined), undefined);
-  chk("297:codexJobs 取数抛错 ⇒ null(不抛)", cj(() => { throw new Error("盘坏了"); })(0), null);
-  chk("297:codexJobs 缺 root ⇒ null", cj(() => ({ jobs: [] }))(0), null);
-  chk("297:codexJobs jobs 不是数组 ⇒ null", cj(() => ({ root: "/repo", jobs: "x" }))(0), null);
+  // 批 313:reviewFacts 通道三态(原 headFacts / pLedger / codexJobs 三条通道的自测随通道删去)
   {
-    const v = cj(() => ({ root: "\\repo", upper: "2026-11-07T09:00:00Z", jobs: [
-      { id: "J1", state: "done", startedAt: "2026-11-07T00:00:00Z", endedAt: "2026-11-07T00:05:00Z", resultAt: "2026-11-07T00:04:59Z",
-        cwd: "\\repo\\scripts", top: "\\repo", threadId: "t", exitCode: 0, failLines: ["429", 5], binSource: "env", unavailable: { reason: "rate-limit", text: "x" } },
-      7, null,
-      { state: "done", exitCode: "0", threadId: 5, startedAt: "不是时刻", resultAt: "", binSource: "evil", unavailable: { reason: 5 } }] }))(0);
-    chk("297/302:codexJobs 归一(ISO→ms、斜杠、坏条目剔掉、字符串退出码 / 非串 threadId / 坏时刻 / 空 resultAt ⇒ null;302:failLines 不再透传,binSource / unavailable.reason 只收合法值)",
-      JSON.stringify([v.root, v.upper, v.jobs.length, v.jobs[0].startedAt, v.jobs[0].endedAt, v.jobs[0].resultAt, v.jobs[0].cwd, v.jobs[0].top, v.jobs[0].failLines,
-        v.jobs[0].binSource, v.jobs[0].unavailable,
-        v.jobs[1].exitCode, v.jobs[1].threadId, v.jobs[1].startedAt, v.jobs[1].resultAt, v.jobs[1].binSource, v.jobs[1].unavailable]),
-      JSON.stringify(["/repo", Date.parse("2026-11-07T09:00:00Z"), 2, Date.parse("2026-11-07T00:00:00Z"), Date.parse("2026-11-07T00:05:00Z"), Date.parse("2026-11-07T00:04:59Z"),
-        "/repo/scripts", "/repo", undefined, "env", { reason: "rate-limit" }, null, null, null, null, null, null]));
-    chk("297 r2:codexJobs 缺 upper ⇒ upper=null", cj(() => ({ root: "/repo", jobs: [] }))(0).upper, null);
-    chk("297 r2:pLedger.settledAt ISO → ms;坏值 ⇒ null", JSON.stringify([pl({ carriers: 0, settledAt: "2026-11-07T07:00:00Z" }).settledAt, pl({ carriers: 0, settledAt: "x" }).settledAt]),
-      JSON.stringify([Date.parse("2026-11-07T07:00:00Z"), null]));
+    const rf = (v) => buildCtx([A([txt("x")])], v === undefined ? {} : { reviewFacts: v }).reviewFacts;
     let calls = 0;
-    const c = cj(() => { calls++; return { root: "/repo", jobs: [] }; });
-    c(5); c(5); c(6);
-    chk("297:codexJobs 同一 since 只取一次", calls, 2);
+    const f = rf(() => { calls++; return { current: { fp: "a".repeat(16), files: {} } }; });
+    chk("313:reviewFacts 未接 ⇒ undefined", rf(undefined), undefined);
+    chk("313:reviewFacts 惰性、只取一次", JSON.stringify([calls, f().current.fp, f() === f(), calls]), JSON.stringify([0, "a".repeat(16), true, 1]));
+    chk("313:reviewFacts 取数抛错 ⇒ null(不抛)", rf(() => { throw new Error("盘坏了"); })(), null);
+    chk("313:reviewFacts 不是函数 ⇒ undefined", rf({ current: null }), undefined);
   }
 
   // S2-b:文件里提到 codex-run.mjs ⇒ 旧实现让跨模型复核那一半消失
