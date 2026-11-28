@@ -63,6 +63,8 @@ import { fileURLToPath } from "node:url";
 import { findBash, normCheckout, parseArm } from "./batch-goal.mjs";
 import { JOB_ROOT as CODEX_JOB_ROOT, isPlaceholder } from "./codex-run.mjs";
 import { readInstallConfig, installNames, INSTALL_CONFIG_FILE } from "./lib/install-config.mjs";
+// 批 317:执行提示与回修提示的第一行——收尾闸 ND 靠它(加上无头来源标记)认出「这是发车脚本拼的,不是人在问」;定义在闸那边
+import { BATCH_RUN_PROMPT_HEAD } from "./lib/gate-ctx.mjs";
 import { createWatch, SAME_ERROR_LIMIT } from "./batch-watch.mjs";
 import { triage as triageAsk, ruleVerdict, DEFAULT_RULES, extraRules, readTriageConfig, appendLedger, verdictRow, DEFAULT_MODEL as TRIAGE_DEFAULT_MODEL, ROUTES, TRIAGE_CONFIG_FILE } from "./batch-triage.mjs";
 
@@ -372,6 +374,7 @@ function constraintLines(C) {
 export function execPrompt(C) {
   const { o } = C;
   return [
+    BATCH_RUN_PROMPT_HEAD,
     `你是批 ${o.batch} 的执行会话:无头运行,由发车脚本拉起,没有人在看,也没有人会回答问题。按下面做完就结束。`,
     "",
     "## 用户原话(逐字)",
@@ -390,6 +393,7 @@ export function repairPrompt(C, k, items) {
   const L = C.launches || [];
   const dn = L.length ? L[L.length - 1].denied : null;
   return [
+    BATCH_RUN_PROMPT_HEAD,
     `回修第 ${k} 轮,共 ${REPAIR_MAX} 轮。发车脚本验收没过,不过项如下(原文):`,
     "",
     ...items.map((it, i) => `### 不过项 ${i + 1}(${it.kind})\n${it.text}`),
@@ -1240,7 +1244,11 @@ async function selfTest() {
   { const C = { o: { batch: "x", instruction: "原话一字不差", conds: ["甲"], checks: [{ i: 0, cmd: "test -f a" }], finishLine: "到 a 为止" }, branch: "batch-run/x" };
     const p = execPrompt(C), r = repairPrompt(C, 2, [{ kind: "check", text: "没过" }]);
     t("提示词:执行提示含原话、条件与检查、终点线、约束与 batch-goal 绝对路径命令形", [p.includes("原话一字不差"), p.includes("条件1:甲"), p.includes("`test -f a`"), p.includes("到 a 为止"), p.includes("不跑 `batch-goal --arm` / `--clear` / `--force`"), p.includes(`"${BG_FWD}" --outcome`), p.includes("条件N:未达成:<理由>")], [true, true, true, true, true, true, true]);
-    t("提示词:回修提示写明第几轮、列不过项、重申约束", [r.startsWith("回修第 2 轮,共 3 轮"), r.includes("没过"), r.includes("不推送、不合并、不切分支")], [true, true, true]);
+    t("提示词:回修提示写明第几轮、列不过项、重申约束", [r.startsWith(`${BATCH_RUN_PROMPT_HEAD}\n回修第 2 轮,共 3 轮`), r.includes("没过"), r.includes("不推送、不合并、不切分支")], [true, true, true]);
+    // 批 317:执行提示、回修提示(含「有拒绝事件」那一段的)第一行都逐字是闸那边定义的固定抬头(收尾闸 ND 靠它认发车脚本的提示词)
+    t("提示词(批 317):执行提示、回修提示都以闸定义的固定抬头 BATCH_RUN_PROMPT_HEAD 开头(独占第一行)",
+      [p, r, repairPrompt({ ...C, launches: [{ k: 1, kind: "exec", denied: { count: 2, tools: { Bash: 2 }, hookRewrite: 0 } }] }, 1, [{ kind: "check", text: "没过" }])].map((s) => s.split("\n")[0] === BATCH_RUN_PROMPT_HEAD),
+      [true, true, true]);
     // 批 316:执行与回修都带「被拒、拒绝里给了钩子改写后的入参 ⇒ 原样重发一次,再拒就换办法并在收尾写明」
     t("提示词(批 316):执行与回修提示都带「钩子改写后的入参原样重发一次」那条约束", [p.includes(HOOK_RETRY_LINE), r.includes(HOOK_RETRY_LINE), HOOK_RETRY_LINE.includes("钩子改写后的入参") && HOOK_RETRY_LINE.includes("原样") && HOOK_RETRY_LINE.length < 140], [true, true, true]);
     // 上一轮没有被拒 ⇒ 回修提示和没有拒绝记录时逐字相同;有 ⇒ 多一段,写次数、工具、做法
@@ -1404,7 +1412,7 @@ async function selfTestE2E(t, tmp) {
   { const r = run("t2", argsFor("t2"), { steps: [{ actions: [W("other2.txt"), CM, { main: "main2.txt" }], result: ok() }, { actions: [W("t2.txt"), CM], result: ok() }] });
     const a1 = r.exec[0]?.argv || [], a2 = r.exec[1]?.argv || [];
     t("② 首轮检查不过 ⇒ 回修一轮过:退出 0、拉起 2 次、验收 2 次", [r.code, r.res.status, r.exec.length, r.res.acceptRounds], [0, "closed", 2, 2]);
-    t("② 第二次拉起带 --resume <同一个会话号>、不带 --session-id;回修提示写明轮次并带检查命令", [valAfter(a2, "--resume") === valAfter(a1, "--session-id"), has(a2, "--session-id"), r.exec[1]?.stdin.startsWith("回修第 1 轮,共 3 轮"), r.exec[1]?.stdin.includes("test -f t2.txt")], [true, false, true, true]);
+    t("② 第二次拉起带 --resume <同一个会话号>、不带 --session-id;回修提示写明轮次并带检查命令", [valAfter(a2, "--resume") === valAfter(a1, "--session-id"), has(a2, "--session-id"), r.exec[1]?.stdin.startsWith(`${BATCH_RUN_PROMPT_HEAD}\n回修第 1 轮,共 3 轮`), r.exec[1]?.stdin.includes("test -f t2.txt")], [true, false, true, true]);
     t("⑧ 基分支前进、不冲突 ⇒ rebase 后关账(两边的提交都在基分支上,工作树已删)", [fs.existsSync(J(A, "t2.txt")), fs.existsSync(J(A, "main2.txt")), r.res.notes.some((n) => /rebase/.test(n)), fs.existsSync(wtOf("t2"))], [true, true, true, false]); }
 
   // ③ 三轮回修仍不过 ⇒ 停(方向复核读不出 ⇒ 继续)

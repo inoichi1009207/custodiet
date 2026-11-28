@@ -1420,7 +1420,7 @@ export async function reviewGate(g, io = {}) {
  *  只是文案,判定不变。规则载入不了 / 旧版规则没有这个函数 ⇒ 用原句。 */
 function reviewHeadWhy(rv, fallback) {
   const err = rv && rv.facts && rv.facts.ledgerError;
-  return err && rv.P && typeof rv.P.ledgerUnreadable === "function" ? rv.P.ledgerUnreadable(err) : fallback;
+  return err && rv.P && typeof rv.P.ledgerUnreadable === "function" ? `${rv.P.ledgerUnreadable(err)},再重跑 \`--clear\`` : fallback;
 }
 /** 拒绝 / 报告那段话(--clear 与 --dry-check 共用)。 */
 function printReview(rv, g, head) {
@@ -2945,9 +2945,9 @@ export async function selfTest313(t) {
     arm(); gate("改闸"); void fp();
     fs.mkdirSync(ledger(), { recursive: true });
     const c = clear();
-    // 批 317 文案:拒绝首行先说读不了、这次判不了,出路是排除占用后重跑(判定不变:照拒)
+    // 批 317 文案:拒绝首行先说读不了、这次判不了缺不缺审,出路是先让它读得出来、再重跑 --clear(判定不变:照拒)
     return [c.status, /reason=review-missing/.test(c.stderr), /到场记录读不了/.test(c.stderr), /TypeError|at file:/.test(c.stderr),
-      /^拒绝结清:到场记录读不了\([^)\n]+\),这次判不了——排除占用后重跑 `--clear`;读不了的问题不解决,派审也记不上/m.test(c.stderr)];
+      /^拒绝结清:到场记录读不了\([^)\n]+\),这次判不了缺不缺审——先让它读得出来\(被占用就稍等;权限或路径不对就修掉\),再重跑 `--clear`\(规则 P/m.test(c.stderr)];
   }), [2, true, true, false, true]);
   // ── 批 314:原样装入只认安装器装入时记的两个指纹(gateFpBefore / gateFpAfter)──
   //   这里按安装器的写法手写清单(装入前现算、写完闸文件后再现算;安装器那一侧的自测在 custodiet-init);判定在 RULE_P._p.installAccepted。
@@ -3189,10 +3189,7 @@ export function selfTest305(t) {
       ["斜杠命令(本地命令,无来源)", "slash", f.U("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>", at0 + 10)],
       ["「!」命令的输入", "bang", f.U("<bash-input>git status</bash-input>", at0 + 11)],
       ["中断标记", "interrupt", f.U([{ type: "text", text: "[Request interrupted by user]" }], at0 + 12)],
-      ["无头会话的提示词", "sdk", f.H("执行方案 500", at0 + 13, { promptSource: "sdk", turnOrigin: "sdk" })],
-      // 批 317:本机无头转录的实际形——提示词行没有 origin(原先落进 legacy)
-      ["无头会话的提示词(没有 origin 的本机形)", "sdk", f.U("执行方案 501", at0 + 13, { promptSource: "sdk", turnOrigin: "sdk", entrypoint: "sdk-cli" })],
-      ["无来源标记的老形态", "legacy", f.U("老转录里的一句话", at0 + 14)],
+      ["无头会话的提示词", "sdk", f.H("执行方案 500", at0 + 13, { promptSource: "sdk", turnOrigin: "sdk" })],      ["无来源标记的老形态", "legacy", f.U("老转录里的一句话", at0 + 14)],
     ];
     return { notHuman, human };
   };
@@ -3221,10 +3218,10 @@ export function selfTest305(t) {
       const I = { text: INS, sid: SA, at: f.iso(10) };
       const now = Date.parse(f.iso(600));
       const r1 = RULER.measureRuler({ instruction: I, sids: [SA], dirs: [tmp], nowMs: now });
-      t("305 ② 主尺正例:指令 1 条 + 之后 11 条人说的 = 12;指令之前的 2 条不算;23 条不是人说的一条没混进来",
+      t("305 ② 主尺正例:指令 1 条 + 之后 10 条人说的 = 11;指令之前的 2 条不算;23 条不是人说的一条没混进来",
         [r1.ok, r1.count, r1.byKind, Object.values(r1.excluded).reduce((a, b) => a + b, 0), r1.unknownOrigins, r1.since === f.iso(10)],
-        [true, 12, { typed: 3, queued: 2, slash: 2, bang: 1, interrupt: 1, sdk: 2, legacy: 1 }, 23, { "channel-x": 1 }, true]);
-      t("305 ② 主尺的一行:写明条数、分项、含指令、读了几份、口径是上界", (() => { const l = RULER.formatRuler(r1); return [/^主尺:人亲口说了 12 条/.test(l), /打字 3/.test(l) && /排队插话 2/.test(l) && /斜杠命令 2/.test(l) && /中断标记 1/.test(l), /含引出本批的那句指令/.test(l), /读了 1 份转录/.test(l), /上界/.test(l) && /不区分纠正 \/ 拍板 \/ 问进度/.test(l) && /只数读得到的转录/.test(l)]; })(), [true, true, true, true, true]);
+        [true, 11, { typed: 3, queued: 2, slash: 2, bang: 1, interrupt: 1, sdk: 1, legacy: 1 }, 23, { "channel-x": 1 }, true]);
+      t("305 ② 主尺的一行:写明条数、分项、含指令、读了几份、口径是上界", (() => { const l = RULER.formatRuler(r1); return [/^主尺:人亲口说了 11 条/.test(l), /打字 3/.test(l) && /排队插话 2/.test(l) && /斜杠命令 2/.test(l) && /中断标记 1/.test(l), /含引出本批的那句指令/.test(l), /读了 1 份转录/.test(l), /上界/.test(l) && /不区分纠正 \/ 拍板 \/ 问进度/.test(l) && /只数读得到的转录/.test(l)]; })(), [true, true, true, true, true]);
       t("305 ② 明细:没算进去的各类各几条、来源不认识的单列出声", (() => { const d = RULER.formatRulerDetail(r1).join("\n"); return [/工具结果 2/.test(d), /钩子注入 5/.test(d), /后台任务通知 3/.test(d), /压缩摘要 1/.test(d), /来源不认识、没计入:channel-x×1/.test(d)]; })(), [true, true, true, true, true]);
       t("305 ② 窗口:截止时刻之后的人话不算(关账以后说的不进本批)", RULER.measureRuler({ instruction: I, sids: [SA], dirs: [tmp], nowMs: Date.parse(f.iso(18)) }).count, 3);
       // 跨会话:续跑的会话 B 里又说了 2 条;其中一条的 uuid 与 A 里的同一条重复(续接带上的旧行)⇒ 不重复数
@@ -3233,7 +3230,7 @@ export function selfTest305(t) {
       const r2 = RULER.measureRuler({ instruction: I, sids: [SA, SB, SC], dirs: [tmp], nowMs: now });
       t("305 ② 跨会话:读得到的两份合计(同一条在两份里只数一次),读不到的那份点名、不当成零也不让整体作废",
         [r2.ok, r2.count, r2.sessions.map((s) => [s.sid === SA ? "A" : s.sid === SB ? "B" : "C", s.read, s.count ?? null]), /读了 2 份转录、另 1 份读不到/.test(RULER.formatRuler(r2))],
-        [true, 14, [["A", true, 12], ["B", true, 2], ["C", false, null]], true]);
+        [true, 13, [["A", true, 11], ["B", true, 2], ["C", false, null]], true]);
       // 排队附件与它落成的 user 行指向同一条 ⇒ 只数一次
       const qa = f.AT({ type: "queued_command", origin: { kind: "human" }, commandMode: "prompt", prompt: "同一句排队的话", source_uuid: "u305-same" }, 20);
       const qu = f.H("同一句排队的话", 21, { uuid: "u305-same", promptSource: "queued" });

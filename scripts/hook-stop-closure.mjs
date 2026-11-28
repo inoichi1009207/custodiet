@@ -5161,14 +5161,25 @@ function selfTest() {
               [before, readLedger(tmpL2).rows.length, f.filter((x) => x.id === "P").map((x) => String(x.msg).split("\n")[0]).join(" | ")], [0, 2, ""]);
             const f2 = recordThenRun([PR], buildCtx(turnE, { reviewFacts: () => ({ ...facts(), rows: [] }) }), () => { throw new Error("台账坏了"); });
             hp("317:记账抛错 ⇒ 规则照跑、提示照出(缺格照说)", f2.some((x) => x.id === "P" && /红队猎手/.test(String(x.msg))), true);
-            // 批 317 文案:到场记录读不了 ⇒ P 提示首行先说读不了、这次判不了,出路是排除占用后重跑;判定不变(照算缺格)
+            // 批 317 文案:到场记录读不了 ⇒ P 提示首行先说读不了、这次判不了缺不缺审,出路是先让它读得出来;判定不变(照算缺格)
             const f3 = runRules([PR], buildCtx(turnE, { reviewFacts: () => ({ ...facts(), rows: [], ledgerError: "EBUSY" }) })).find((x) => x.id === "P");
             const first3 = String(f3 && f3.msg).split("\n")[0];
-            hp("317 文案:到场记录读不了(EBUSY)⇒ P 首行先说读不了、这次判不了,出路排除占用后重跑 --clear;判定照旧是缺格",
-              [/^\*\*规则 P\(只提示\)\*\*:到场记录读不了\(EBUSY\),这次判不了/.test(first3), first3.includes("排除占用后重跑 `--clear`;读不了的问题不解决,派审也记不上"),
-                PR._p.reviewVerdict({ ...facts(), rows: [], ledgerError: "EBUSY" }).status], [true, true, "missing"]);
+            hp("317 文案:到场记录读不了(EBUSY)⇒ P 首行先说读不了、这次判不了缺不缺审,出路「先让它读得出来」(不叫人重跑 --clear、不说派审记不上);判定照旧是缺格",
+              [first3.startsWith("**规则 P(只提示)**:到场记录读不了(EBUSY),这次判不了缺不缺审——先让它读得出来(被占用就稍等;权限或路径不对就修掉)"),
+                /--clear|派审也记不上/.test(first3), PR._p.reviewVerdict({ ...facts(), rows: [], ledgerError: "EBUSY" }).status], [true, false, "missing"]);
             const f4 = runRules([PR], buildCtx(turnE, { reviewFacts: () => ({ ...facts(), rows: [] }) })).find((x) => x.id === "P");
             hp("317 文案对照:读得到、只是缺 ⇒ 首行照旧说缺哪几格", /^\*\*规则 P\(只提示\)\*\*:改了闸引擎文件,现值指纹 \w+ 上还缺 红队猎手、误拦猎手/.test(String(f4 && f4.msg)), true);
+            // 批 317 红队 BP-2:去重键要分「到场记录读不读得出」——先提示过「读不了」,读得到了、仍缺同样几格时,「还缺哪几格、怎么派」要再出
+            {
+              const seenF = path.join(os.tmpdir(), `notice-seen-317-${process.pid}.json`);
+              try {
+                const kf = noticeKeyOf((x) => String(x.msg).split("\n")[0]);
+                const unread = () => runRules([PR], buildCtx(turnE, { reviewFacts: () => ({ ...facts(), rows: [], ledgerError: "EBUSY" }) })).filter((x) => x.id === "P");
+                const readable = () => runRules([PR], buildCtx(turnE, { reviewFacts: () => ({ ...facts(), rows: [] }) })).filter((x) => x.id === "P");
+                const n1 = dedupNotices(seenF, "s317", unread(), kf).length, n2 = dedupNotices(seenF, "s317", readable(), kf).length, n3 = dedupNotices(seenF, "s317", readable(), kf).length;
+                hp("317 BP-2:同一缺格状态下 读不了 → 读得到,第二次的提示会出;读得到 → 仍读得到,只提示一次", [n1, n2, n3], [1, 1, 0]);
+              } finally { try { fs.rmSync(seenF, { force: true }); } catch { /* 无 */ } }
+            }
             const KR = RULES.find((r) => r.id === "K");
             hp("317 文案:K 的拒清提示列拒因时含 review-missing", /review-missing/.test(KR.message(["本轮跑了 --clear,但结清被拒(拒清痕迹 2026-11-28T00:00:00Z)"], { batchGoal: { batch: "317" } })), true);
           } finally { try { fs.rmSync(path.dirname(path.dirname(tmpL2)), { recursive: true, force: true }); } catch { /* 无 */ } }
