@@ -367,6 +367,9 @@ export function summarizeDenials(list) {
 const toolsText = (tools) => Object.entries(tools || {}).map(([k, n]) => `${k}×${n}`).join("、");
 export const HOOK_RETRY_LINE = "工具调用被拒、而拒绝的话里给出了钩子改写后的入参时:下一条原样照那份入参重发一次,别自己另改参数;再被拒就换个办法,并在收尾里写明哪一次调用被拒、拒绝的原话。";
 // 0.17.2:原结尾「写明被拒的是什么」命中收尾闸 ND 的提问正则(「是什么」),无头会话里 ND 当轮提示、模型多续一轮;改写,意思不变
+// 批 319:写完裁决后收尾闸只提示的规则(实测是 I)响一句,模型多回一轮,那一轮没有裁决 ⇒ 验收(只读最后一条)判缺、白回修一次。
+//   验收的读法不动,只在提示词里要求「再回复就把全部裁决原样再写一遍」。执行与回修共用 constraintLines,两边都带。
+export const VERDICT_REPEAT_LINE = "写完逐条裁决之后,如果又收到提示(比如收尾钩子的提醒)而要再回复一条:那条新回复的末尾把全部逐条裁决原样再写一遍,因为发车脚本只读你最后一条消息里的裁决,前面写过的不算。";
 
 // ── 提示词 ────────────────────────────────────────────────────────────────────────────
 function condLines(o) {
@@ -393,6 +396,7 @@ function constraintLines(C) {
     `- 有可见成果:\`node --no-warnings "${BG_FWD}" --outcome "<成果一句话>"\`;做了决定:\`node --no-warnings "${BG_FWD}" --decision "<决定一句话>"\`(那句话别以 \`--\` 开头,会被当成漏写了值而拒收)。`,
     `- 随时可以自查:\`node --no-warnings "${BG_FWD}" --dry-check\`(只跑登记的检查,不结清)。`,
     `- 最后一条消息末尾逐条写:\`条件N:达成\` / \`条件N:未达成:<理由>\` / \`条件N:不适用:<理由>\`(N = 1…${C.o.conds.length},每条一行)。`,
+    `- ${VERDICT_REPEAT_LINE}`,
     "- 你结束后,发车脚本会重跑上面的检查、看工作树干不干净、读你写的逐条裁决;不过就回到这个会话让你回修。",
   ];
 }
@@ -1305,6 +1309,11 @@ async function selfTest() {
     t("提示词:回修提示写明第几轮、列不过项、重申约束", [r.startsWith(`${BATCH_RUN_PROMPT_HEAD}\n回修第 2 轮,共 3 轮`), r.includes("没过"), r.includes("不推送、不合并、不切分支")], [true, true, true]);
     // 批 316:执行与回修都带「被拒、拒绝里给了钩子改写后的入参 ⇒ 原样重发一次,再拒就换办法并在收尾写明」
     t("提示词(批 316):执行与回修提示都带「钩子改写后的入参原样重发一次」那条约束", [p.includes(HOOK_RETRY_LINE), r.includes(HOOK_RETRY_LINE), HOOK_RETRY_LINE.includes("钩子改写后的入参") && HOOK_RETRY_LINE.includes("原样") && HOOK_RETRY_LINE.length < 140], [true, true, true]);
+    // 批 319:写完裁决又被提示而再回复 ⇒ 新回复末尾把全部裁决原样再写一遍;执行与回修都带,紧跟在「最后一条消息末尾逐条写」之后;
+    //   这句本身不命中闸 ND 的提问正则(0.17.1 栽过:句末问句形状让 ND 当轮提示、多续一轮)
+    t("提示词(批 319):执行与回修提示都带「再回复就把全部裁决原样再写一遍」,紧跟裁决格式那一行;这句不命中 ND 提问正则",
+      [p.includes(`- ${VERDICT_REPEAT_LINE}`), r.includes(`- ${VERDICT_REPEAT_LINE}`), p.includes(`每条一行)。\n- ${VERDICT_REPEAT_LINE}`), VERDICT_REPEAT_LINE.includes("原样再写一遍") && VERDICT_REPEAT_LINE.includes("只读你最后一条消息"), (VERDICT_REPEAT_LINE.match(ND_Q_COPY) || [null])[0]],
+      [true, true, true, true, null]);
     // 上一轮没有被拒 ⇒ 回修提示和没有拒绝记录时逐字相同;有 ⇒ 多一段,写次数、工具、做法
     const Cd = (denied) => ({ ...C, launches: [{ k: 1, kind: "exec", denied }] });
     const r0 = repairPrompt(Cd({ count: 0, tools: {}, hookRewrite: 0 }), 2, [{ kind: "check", text: "没过" }]);
