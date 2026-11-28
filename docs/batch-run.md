@@ -57,7 +57,7 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 
 **怎么判**,分两级:
 
-1. **规则**。指令里出现红线一类的词 ⇒ `plan`,不调模型。内置的规则(每条有名字,中文按子串比,英文按整词、不分大小写):`server`(服务器)、`online`(线上)、`production`(生产环境、生产库、production、prod)、`deploy`(部署、上线、deploy)、`publish`(发布、发版、发包、publish、release)、`public`(公开、对外可见、make … public、public repo)、`irreversible`(不可逆、删库、删除仓库、delete the repo)、`force-push`(强推、强制推送、force-push、push --force)、`drop`(删表、清库、drop table、truncate table)、`credential`(凭据、凭证、密钥、口令、密码(「密码学」不算)、credential、secret、API key、password、passwd)、`payment`(付款、支付、扣款、转账、退款、payment、billing、refund)。词表宁窄勿宽:「public method」「drag and drop」「release notes」「发布说明」「生产力」「密码学」「passwordless」都不命中;`token` 不在词表里(「token 消耗」「tokenizer」这类话太常见)。
+1. **规则**。指令里出现红线一类的词 ⇒ `plan`,不调模型。内置的规则(每条有名字,中文按子串比,英文按整词、不分大小写):`server`(服务器)、`online`(线上)、`production`(生产环境、生产库、production、prod)、`deploy`(部署、上线、deploy)、`publish`(发布、发版、发包、publish、release)、`public`(公开、对外可见、make … public、public repo)、`irreversible`(不可逆、删库、删除仓库、delete the repo)、`force-push`(强推、强制推送、force-push、push --force)、`drop`(删表、清库、drop table、truncate table)、`credential`(凭据、凭证、密钥、口令、credential、secret、API key)、`payment`(付款、支付、扣款、转账、退款、payment、billing、refund)。词表宁窄勿宽:「public method」「drag and drop」「release notes」「发布说明」「生产力」都不命中。
 2. **便宜模型**。规则没命中才调:`claude -p --model <名> --max-turns 1 --output-format json --tools "" --no-session-persistence --strict-mcp-config`,提示词走 stdin,工作目录是系统临时目录下新建的空目录(项目的钩子和规矩文件不会加载进来),60 秒没答完就杀掉。提示词里只有那句指令和三条路线的定义,要求只回两行:第一行是三个词之一,第二行是一句理由;并告诉它拿不准时选 `criteria`。解析是宽容的:大小写、多余空白、包了代码块、Markdown 强调、「路线:」一类前缀、判词和理由写在同一行,都认。
 
 **判成 `criteria` 时再问两次**(0.17.1):模型第一次读出的判词是 `criteria` 时,用同一个模型、同一句话串行再问两次,三票取多数:有任何一票 `plan` ⇒ `plan`;再问的两票都是 `direct` ⇒ `direct`;其余 ⇒ `criteria`。再问的那次读不出判词,就当它投了 `criteria`。第一次是 `plan`、`direct`,或者第一次就读不出(`fallback`),都只问一次。判词对象多两个键:`votes`(三票,如 `["criteria","direct","direct"]`)和 `voteDetail`(每次的路线、来源、理由、花费、耗时);`costUsd`、`ms` 是三次合计;`source` 仍是 `model`;`reason` 取与最终路线一致的第一张模型票的理由,后面附上票面。没有再问时这两个键不出现(单独调分流的结果行里为 `null`)。缘由:同一句小改动判 9 次有 1 次 `criteria`,只给一句话的发车因此被拒,人得多说一句(见「已知限制」)。
@@ -92,6 +92,7 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 
 - 规则只认字面词。换个说法(「推到正式机上」「让所有人都能看到」)规则认不出,要靠模型;模型也判错时,`direct` 路线照样要过检查和上限,代价是检查和上限兜得住的那一部分。
 - 规则会误拦说到红线词、其实只动本地的话(「给部署文档改个错字」会命中 `deploy`)。出路是 `--route`。
+- 判 `criteria` 时三问取多数(0.17.1),给「碰凭据、但词表认不出的话」多了一条变成「直接做」的小路:比如「把数据库密码换成新的」,第一票判成要写完成标准、后两票判成直接做,就会发车(改前第一票是 `criteria` 就拒绝发车;第一票直接判 `direct` 的那条路改前就有)。词表有意没收「密码 / password」:收了会把登录、注册功能相关的日常本地改动(「密码强度校验改成至少 8 位」「fix password validation regex」)拒在发车之前。在意的仓在 `batch-triage.json` 的 `planPatterns` 里自己加,比如 `"planPatterns": ["密码", "password"]`。
 - `direct` 的缺省检查是整个仓共用的一条,证明不了「这句话真做完了」,只证明「没把仓弄坏」这一类事。要更强的检查就自己写 `--check`。
 - 模型的判词只是一个便宜模型读一句话的印象;没有拿真实指令量过准确率,`--stats` 的返工数是将来校准的唯一读数。
 

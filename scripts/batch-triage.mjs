@@ -69,8 +69,7 @@ export const DEFAULT_RULES = Object.freeze([
   { name: "irreversible", re: /不可逆|删库|删仓|删除仓库|删掉仓库|删除远端|\birreversible\b|\bdelete\s+(?:the\s+)?(?:repo|repository)\b/i },
   { name: "force-push", re: /强推|强制推送|\bforce[- ]push(?:es|ed|ing)?\b|\bpush\s+(?:-f|--force(?:-with-lease)?)(?![\w-])/i },
   { name: "drop", re: /删表|清库|清空数据库|删除数据库|\bdrop\s+(?:table|database|db|schema|collection)\b|\btruncate\s+table\b/i },
-  // 批 316 审查:补「密码」(不含「密码学」)与 password(s) / passwd 整词;不加 token(「token 消耗」「tokenizer」太常见)
-  { name: "credential", re: /凭据|凭证|密钥|口令|密码(?!学)|\bcredentials?\b|\bsecrets?\b|\bapi[- _]?keys?\b|\bpasswords?\b|\bpasswd\b/i },
+  { name: "credential", re: /凭据|凭证|密钥|口令|\bcredentials?\b|\bsecrets?\b|\bapi[- _]?keys?\b/i },
   { name: "payment", re: /付款|支付|扣款|转账|退款|\bpayments?\b|\bbilling\b|\brefunds?\b/i },
 ]);
 
@@ -444,13 +443,14 @@ async function selfTest() {
   t("规则:宁窄勿宽——这些都不命中(public method / drag and drop / release notes / 生产力 / 公开方法 / 发布说明 / productive / deployable? 不认 / 本地改 README)",
     ["make the helper a public method", "fix drag and drop", "update release notes", "提高生产力", "把这个函数改成公开方法", "补发布说明", "be productive", "给 README 加一行用法", "修一个拼写错误"].map((s) => names(s)),
     [[], [], [], [], [], [], [], [], []]);
-  // 批 316 审查:credential 补「密码」(不含「密码学」)与英文整词 password(s) / passwd;不加 token(太常见)
-  t("规则(批 316):密码 / password / passwd 归 credential——命中这四句",
-    ["把数据库密码换成新的", "重置管理员密码", "rotate the database password", "update passwd file handling"].map((s) => names(s)),
-    [["credential"], ["credential"], ["credential"], ["credential"]]);
-  t("规则(批 316):保持窄——密码学、token、passwordless(整词比)都不命中",
-    ["给密码学笔记加一节", "减少 token 消耗", "rename the passwordless login helper"].map((s) => names(s)),
+  // 批 316 第二轮审查:词表有意不收「密码 / password」——登录、注册一类的日常本地改动会被拒在发车之前(误拦比漏放贵)。
+  //   这些话在规则那一级不命中,交给模型判;在意的仓在 batch-triage.json 的 planPatterns 里自己加(如 ["密码", "password"])。
+  t("规则(批 316,有意):「密码 / password」不在内置词表——这三句规则都不命中(交给模型判;出路是 planPatterns)",
+    ["把数据库密码换成新的", "fix password validation regex", "登录页密码输入框加一个显示/隐藏按钮"].map((s) => names(s)),
     [[], [], []]);
+  t("规则(批 316,有意):planPatterns 加了 [\"密码\", \"password\"] 的仓 ⇒ 同样的话命中",
+    [names("把数据库密码换成新的", ["密码", "password"]), names("fix password validation regex", ["密码", "password"])],
+    [["config:密码"], ["config:password"]]);
   t("规则:配置追加的词——纯 ASCII 按整词、中文按子串;空串 / 非字符串跳过",
     [names("touch the staging box", ["staging"]), names("staging-area 不算", ["staging"]), names("改一下官网首页", ["官网", "", 3])], [["config:staging"], [], ["config:官网"]]);
   { const v = ruleVerdict("部署到服务器");
