@@ -567,7 +567,8 @@ const manifest = { path: ".claude/custodiet-manifest.json" };
     const ig = spawnSync("git", ["-C", T, "check-ignore", "-q", manifest.path], { windowsHide: true, timeout: 20000 });
     manifest.ignored = ig.status === 0;
   } catch { manifest.ignored = null; }
-  if (sourceClean !== true) process.stderr.write(`⚠ 安装源树${sourceClean === false ? "有未提交的改动" : "不是 git 仓或读不到状态"}:清单照写,但闸不会把这次装闸认作原样装入(装闸提交要红队与误拦猎手两者)\n`);
+  if (sourceClean !== true) process.stderr.write(`⚠ 安装源树${sourceClean === false ? "有未提交的改动" : "不是 git 仓或读不到状态"}:清单照写,但闸不会把这次装闸认作原样装入(关账时这次装闸要三方审:红队猎手、误拦猎手、跨模型)。` +
+    `想免审:从干净的 git 克隆重装(先提交或收起源树的改动)。\n`);
 }
 
 // ── .gitignore:追加闸的运行时台账 ─────────────────────────────────────

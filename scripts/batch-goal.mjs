@@ -3023,6 +3023,24 @@ export async function selfTest313(t) {
     b.w(b.repo, ENG, "// v2 改了没提交\n");
     return [...both, v("worktree"), v("head")];
   }), ["installed", "installed", "missing", "installed"]);
+  // 批 314 r1(红队 R3-1):到场记录读不了 ≠ 账本为空;空账时装入前指纹须等于本批基点那棵树的
+  t("314 r1 到场记录读不了 + 清单两腿都对 ⇒ 要三方并出声;钩子侧与关账侧一致", box((b) => {
+    b.arm();
+    fs.mkdirSync(b.ledger(), { recursive: true });   // 到场记录的位置被一个目录占着 ⇒ 读不了
+    install(b, { [ENG]: "// v1\n" }); b.commit(b.repo, "install");
+    const c = b.clear();
+    const g0 = JSON.parse(fs.readFileSync(path.join(b.repo, ".claude", ".batch-goal.json"), "utf8"));
+    const v = (mode) => RP.reviewVerdict(gatherReviewFacts({ dir: b.repo, mode, batch: g0, jobsDir: path.join(b.tmp, "t", "codex-run-jobs") })).status;
+    return [c.status, /reason=review-missing/.test(c.stderr), /到场记录读不了/.test(c.stderr), v("worktree"), v("head")];
+  }), [2, true, true, "missing", "missing"]);
+  t("314 r1 空账 + 开批后先改闸再升级(装入前 != 本批基点指纹)⇒ 要三方;钩子侧与关账侧一致", box((b) => {
+    b.arm(); b.w(b.repo, OWN, "// 开批后先改的闸\n"); b.commit(b.repo, "unreviewed");
+    install(b, { [ENG]: "// v1\n" }); b.commit(b.repo, "install");
+    const c = b.clear();
+    const g0 = JSON.parse(fs.readFileSync(path.join(b.repo, ".claude", ".batch-goal.json"), "utf8"));
+    const v = (mode) => RP.reviewVerdict(gatherReviewFacts({ dir: b.repo, mode, batch: g0, jobsDir: path.join(b.tmp, "t", "codex-run-jobs") })).status;
+    return [c.status, /reason=review-missing/.test(c.stderr), v("worktree"), v("head")];
+  }), [2, true, "missing", "missing"]);
   t("313 出路走得通:欠审被拒后照提示记一笔 P 误报 ⇒ 重跑 --clear 放行,结清行记下那一笔的 h,基线记成 waived", box(({ arm, gate, clear, jrows, env, E, repo, ledger }) => {
     arm(); gate("改闸");
     const c1 = clear();

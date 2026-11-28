@@ -265,7 +265,8 @@ export function gatherReviewFacts({ dir = process.cwd(), mode = "head", batch = 
     if (!rev) facts.noBase = true;
     else {
       const bf = treeFiles(info.top, rev);
-      if (bf) facts.base = { fp: combineFp(bf), files: bf, rev };
+      // fromBatch:参照是不是本批基点(钩子侧没开批时退用 HEAD,那不是批基点)。规则 P 空账时拿批基点核装入前指纹(批 314 r1)
+      if (bf) facts.base = { fp: combineFp(bf), files: bf, rev, fromBatch: rev === base };
       else facts.baseError = `取不到 ${String(rev).slice(0, 12)} 的闸文件清单`;
     }
     if (facts.noBase || facts.baseError || (facts.base && facts.base.fp === current.fp)) return facts;
