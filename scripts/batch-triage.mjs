@@ -13,6 +13,9 @@
 //      工作目录是系统临时目录下新建的空目录(项目的钩子和规矩文件不加载),到 60 秒杀掉。缺省模型 haiku。
 //   读不出判词(超时、非零退出、格式认不出、找不到 claude)⇒ criteria,source = fallback:规则那一级已经把红线筛过,
 //   走中间档只是让调用方多写一份完成标准,不会漏掉检查。
+//   模型第一次就读出 criteria ⇒ 同一句话再问两次(串行)取多数(批 316):有一票 plan ⇒ plan;再问的两票都是 direct ⇒ direct;
+//   其余 ⇒ criteria。再问时读不出按 criteria 算。第一次是 plan / direct / 读不出 ⇒ 只问一次。
+//   缘由:同一句小改动判 9 次有 1 次 criteria,没带 --cond 的发车就被拒(triage-need-criteria),人得多说一句;多问两次压这种抖动。
 //
 // 代价不对称(拿不准时照这个定):把该走轻量路线的话判成 plan,人要多说一句话(贵)⇒ 规则词表宁窄勿宽,模型被告知拿不准选 criteria;
 //   把碰线上内容的话放进 direct 的代价由规则那一级兜,不靠模型。
@@ -23,12 +26,16 @@
 //   node --no-warnings scripts/batch-triage.mjs --stats                              只读:按路线数判词条数与返工条数
 //   node --no-warnings scripts/batch-triage.mjs --self-test
 // stdout 最后一行恒为 `BATCH_TRIAGE_RESULT=<JSON>`(自测除外,自测末行是「batch-triage 自测 N/M」);进度写 stderr。
-//   判词 JSON 的键:route reason source(rule / model / fallback / caller)ruleHits model costUsd ms。
+//   判词 JSON 的键:route reason source(rule / model / fallback / caller)ruleHits model costUsd ms votes voteDetail。
+//   costUsd / ms 是这次判词的合计(三问时是三次之和);votes 是三问的票(如 ["criteria","direct","direct"],没三问 ⇒ null),
+//   voteDetail 是各次的 { route source reason costUsd ms }(没三问 ⇒ null)。
 //   出了判词(含兜底)、记账、统计 ⇒ 退出 0;用法错误 ⇒ 退出 2。
 //
 // 配置(都可缺省):主 checkout 根目录的 `batch-triage.json`(和 gate-install.json 同目录)。
 //   gate-install.json 的读取器(lib/install-config.mjs,闸引擎文件)遇到没见过的键会整份判坏,所以分流的配置放独立文件:
-//   { "planPatterns": ["<追加的词>", …], "model": "<模型名>", "directCheck": "<命令>" | { "cmd": "<命令>", "expect": "<子串>" | "expectRe": "<正则>" } }
+//   { "planPatterns": ["<追加的词>", …], "model": "<模型名>", "directCheck": "<命令>" | { "cmd": "<命令>", "expect": "<子串>" | "expectRe": "<正则>" },
+//     "executorSettingSources": "project,local" }
+//   executorSettingSources:发车脚本执行与回修会话的 --setting-sources 缺省值;本脚本原样转交,形状由 batch-run 校验。
 //   planPatterns 是字面词:纯 ASCII 的按整词、不分大小写比;含中文的按子串比。认不出的键只提示,不判坏。
 // 落盘:每出一次判词、每记一笔返工,往 `<主 checkout>/.claude/.batch-run/triage.jsonl` 追加一行(已在 .gitignore)。
 //   当前目录不在 git 仓里 ⇒ 不落盘,stderr 提示一行,判词照出。
@@ -222,20 +229,51 @@ export function askModel({ instruction, model = DEFAULT_MODEL, bin = resolveClau
   });
 }
 
-/** 两级都过:规则命中 ⇒ plan;noModel ⇒ criteria / fallback;否则问模型。 */
-export async function triage({ instruction, model, noModel = false, planPatterns = [], bin, timeoutMs } = {}) {
+/** 一次问答 ⇒ 它投的票:模型读出了路线词 ⇒ 那个词;读不出(fallback 等)⇒ criteria。纯函数。 */
+export const voteOf = (v) => (v && v.source === "model" && ROUTES.includes(v.route) ? v.route : "criteria");
+/** 第一票是 criteria 时的三问取多数(批 316)。asks = [第一次, 再问一, 再问二] 三个判词。纯函数。
+ *  有一票 plan ⇒ plan;再问的两票都是 direct ⇒ direct;其余 ⇒ criteria。
+ *  理由取与最终路线一致的第一张模型票(criteria 时就是第一票),后面附上票面;花费合计读得到的(都读不到 ⇒ null)。 */
+export function majorityVerdict(asks) {
+  const votes = asks.map(voteOf);
+  const route = votes.includes("plan") ? "plan" : votes.length === 3 && votes[1] === "direct" && votes[2] === "direct" ? "direct" : "criteria";
+  const pick = asks.find((a, i) => votes[i] === route && a.source === "model") || asks[0];
+  const costs = asks.map((a) => Number(a.costUsd)).filter((c, i) => asks[i].costUsd != null && Number.isFinite(c));
+  const tally = asks.map((a, i) => (a.source === "model" ? votes[i] : "读不出(按 criteria 算)")).join(" / ");
+  return {
+    route, reason: `${pick.reason}(第一次判 criteria,再问两次取多数:${tally})`, source: "model", ruleHits: [], model: asks[0].model ?? null,
+    costUsd: costs.length ? round4(costs.reduce((s, c) => s + c, 0)) : null,
+    ms: asks.reduce((s, a) => s + (Number(a.ms) || 0), 0),
+    votes,
+    voteDetail: asks.map((a) => ({ route: a.route, source: a.source, reason: a.reason, costUsd: a.costUsd ?? null, ms: a.ms ?? null })),
+  };
+}
+/** 两级都过:规则命中 ⇒ plan;noModel ⇒ criteria / fallback;否则问模型。
+ *  模型第一次就读出 criteria ⇒ 同一句话再问两次(串行),按 majorityVerdict 取多数;第一次是 plan / direct / 读不出 ⇒ 只问这一次。
+ *  ask 是测试接缝(缺省 askModel)。 */
+export async function triage({ instruction, model, noModel = false, planPatterns = [], bin, timeoutMs, ask = askModel } = {}) {
   const t0 = Date.now();
   const rv = ruleVerdict(instruction, [...DEFAULT_RULES, ...extraRules(planPatterns)]);
   if (rv) return { ...rv, ms: Date.now() - t0 };
   if (noModel) return { ...fallback("没调模型:--no-model"), ms: Date.now() - t0 };
-  return askModel({ instruction, model: model || DEFAULT_MODEL, bin: bin === undefined ? resolveClaudeBin() : bin, timeoutMs });
+  const once = () => ask({ instruction, model: model || DEFAULT_MODEL, bin: bin === undefined ? resolveClaudeBin() : bin, timeoutMs });
+  const first = await once();
+  if (!(first && first.source === "model" && first.route === "criteria")) return first;
+  const asks = [first];
+  for (let i = 0; i < 2; i++) {
+    let v;
+    try { v = await once(); } catch (e) { v = fallback(`再问时抛错:${e && e.message}`, { model: first.model }); }
+    asks.push(v);
+  }
+  return { ...majorityVerdict(asks), ms: Date.now() - t0 };
 }
 
 // ── 配置与落盘 ────────────────────────────────────────────────────────────────────────
-const CONF_KEYS = new Set(["planPatterns", "model", "directCheck", "_note"]);
-/** 读 `<root>/batch-triage.json`。没有 ⇒ 全缺省。坏件 ⇒ 全缺省 + error;认不出的键 / 坏条目 ⇒ notes(不判坏)。不抛。 */
+const CONF_KEYS = new Set(["planPatterns", "model", "directCheck", "executorSettingSources", "_note"]);
+/** 读 `<root>/batch-triage.json`。没有 ⇒ 全缺省。坏件 ⇒ 全缺省 + error;认不出的键 / 坏条目 ⇒ notes(不判坏)。不抛。
+ *  executorSettingSources 原样透传、不在这里校验(形状由 batch-run 判,不合法时它拒绝发车)。 */
 export function readTriageConfig(root) {
-  const out = { planPatterns: [], model: null, directCheck: null, notes: [], error: null, file: null };
+  const out = { planPatterns: [], model: null, directCheck: null, executorSettingSources: null, notes: [], error: null, file: null };
   if (!root) return out;
   const file = path.join(root, TRIAGE_CONFIG_FILE);
   let text;
@@ -244,7 +282,8 @@ export function readTriageConfig(root) {
   let o;
   try { o = JSON.parse(text.replace(/^﻿/, "")); } catch (e) { out.error = `${TRIAGE_CONFIG_FILE} 不是合法 JSON(${e.message.slice(0, 80)}),按全缺省走`; return out; }
   if (!o || typeof o !== "object" || Array.isArray(o)) { out.error = `${TRIAGE_CONFIG_FILE} 顶层要是对象,按全缺省走`; return out; }
-  for (const k of Object.keys(o)) if (!CONF_KEYS.has(k)) out.notes.push(`${TRIAGE_CONFIG_FILE} 有认不出的键 ${k}(认的:planPatterns model directCheck),不理它`);
+  for (const k of Object.keys(o)) if (!CONF_KEYS.has(k)) out.notes.push(`${TRIAGE_CONFIG_FILE} 有认不出的键 ${k}(认的:planPatterns model directCheck executorSettingSources),不理它`);
+  if (o.executorSettingSources !== undefined) out.executorSettingSources = o.executorSettingSources;
   if (o.planPatterns !== undefined) {
     if (!Array.isArray(o.planPatterns)) out.notes.push("planPatterns 要是字符串数组,不理它");
     else for (const w of o.planPatterns) { if (typeof w === "string" && w.trim()) out.planPatterns.push(w.trim()); else out.notes.push(`planPatterns 里有一条不是非空字符串(${JSON.stringify(w)}),跳过`); }
@@ -277,7 +316,7 @@ export function appendLedger(root, row) {
 }
 /** 判词 ⇒ 账里的一行。 */
 export function verdictRow(v, { instruction, batch = null, via = "batch-triage" } = {}) {
-  return { kind: "triage", via, batch, instruction, route: v.route, reason: v.reason, source: v.source, ruleHits: v.ruleHits || [], model: v.model ?? null, costUsd: v.costUsd ?? null, ms: v.ms ?? null };
+  return { kind: "triage", via, batch, instruction, route: v.route, reason: v.reason, source: v.source, ruleHits: v.ruleHits || [], model: v.model ?? null, costUsd: v.costUsd ?? null, ms: v.ms ?? null, votes: v.votes ?? null };
 }
 /** 按路线数判词条数与返工条数。返工归到同批号**最后一次**判词的路线;找不到判词的记 unmatched。纯函数。 */
 export function stats(rows) {
@@ -361,22 +400,26 @@ async function main(argv) {
   say(`判词:${v.route}(${v.source})${v.reason}`);
   if (root) appendLedger(root, verdictRow(v, { instruction: o.instruction, batch: o.batch }));
   else say("不在 git 仓里:判词不落盘");
-  const keys = ["route", "reason", "source", "ruleHits", "model", "costUsd", "ms"];
+  const keys = ["route", "reason", "source", "ruleHits", "model", "costUsd", "ms", "votes", "voteDetail"];
   process.stdout.write(RESULT_KEY + JSON.stringify(Object.fromEntries(keys.map((k) => [k, v[k] ?? (k === "ruleHits" ? [] : null)]))) + "\n");
   return 0;
 }
 
 // ── 自测 ──────────────────────────────────────────────────────────────────────────────
-// 假 claude:读 BATCH_TRIAGE_FAKE_PLAN({ reply, code, sleepMs, raw }),把 argv / cwd / stdin 记进 BATCH_TRIAGE_FAKE_CALLS,打一个 json 结果。
+// 假 claude:读 BATCH_TRIAGE_FAKE_PLAN({ reply, code, sleepMs, raw, isError, cost }),把 argv / cwd / stdin 记进 BATCH_TRIAGE_FAKE_CALLS,打一个 json 结果。
+//   剧本带 replies 数组 ⇒ 第 N 次被拉起(按 CALLS 里已有的行数算,调用是串行的)执行 replies[N];超出 ⇒ 答一句认不出的话。
 export const FAKE_TRIAGE_CLAUDE_SRC = String.raw`
 import fs from "node:fs";
-const plan = JSON.parse(fs.readFileSync(process.env.BATCH_TRIAGE_FAKE_PLAN, "utf8"));
+const whole = JSON.parse(fs.readFileSync(process.env.BATCH_TRIAGE_FAKE_PLAN, "utf8"));
+let idx = 0;
+try { idx = fs.readFileSync(process.env.BATCH_TRIAGE_FAKE_CALLS, "utf8").split("\n").filter(Boolean).length; } catch {}
+const plan = Array.isArray(whole.replies) ? (whole.replies[idx] || { reply: "剧本没有这一步" }) : whole;
 const chunks = [];
 for await (const c of process.stdin) chunks.push(c);
-fs.appendFileSync(process.env.BATCH_TRIAGE_FAKE_CALLS, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), stdin: Buffer.concat(chunks).toString("utf8"), sid: process.env.CLAUDE_CODE_SESSION_ID || null }) + "\n");
+fs.appendFileSync(process.env.BATCH_TRIAGE_FAKE_CALLS, JSON.stringify({ idx, argv: process.argv.slice(2), cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), stdin: Buffer.concat(chunks).toString("utf8"), sid: process.env.CLAUDE_CODE_SESSION_ID || null }) + "\n");
 if (plan.sleepMs) await new Promise((r) => setTimeout(r, plan.sleepMs));
 if (plan.raw !== undefined) process.stdout.write(plan.raw);
-else process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: plan.isError ?? false, result: plan.reply ?? "", total_cost_usd: 0.0012, num_turns: 1 }) + "\n");
+else process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: plan.isError ?? false, result: plan.reply ?? "", total_cost_usd: plan.cost ?? 0.0012, num_turns: 1 }) + "\n");
 process.exit(plan.code ?? 0);
 `;
 
@@ -428,6 +471,60 @@ async function selfTest() {
       { kind: "rework", batch: "b" }, { kind: "rework", batch: "zz" }, null]),
     { byRoute: { plan: { verdicts: 0, rework: 0, bySource: {} }, criteria: { verdicts: 1, rework: 0, bySource: { fallback: 1 } }, direct: { verdicts: 2, rework: 1, bySource: { model: 1, caller: 1 } } }, unmatchedRework: 1, badRows: 1 });
 
+  // ── 判 criteria 再问两次取多数(批 316)。桩替掉 askModel;bin: null 兜底——桩没接上时也只会走「找不到 claude」,不拉起真模型 ──
+  { const stub = (seq) => {
+      const calls = [];
+      const ask = async (a) => {
+        calls.push(a);
+        const k = calls.length, s = seq[k - 1];
+        if (s === "fail" || s === undefined) return fallback("桩:读不出", { model: a.model, costUsd: null, ms: 2 });
+        return { route: s, reason: `桩理由${k}:${s}`, source: "model", ruleHits: [], model: a.model, costUsd: round4(0.001 * k), ms: 2 };
+      };
+      return { ask, calls };
+    };
+    const go = async (seq, extra = {}) => { const s = stub(seq); const v = await triage({ instruction: "给 README 加一行用法", bin: null, ask: s.ask, ...extra }); return { v, n: s.calls.length, calls: s.calls }; };
+    { const r = await go(["direct"]);
+      t("三问:第一次 direct ⇒ 只调一次,判词原样(没有 votes)", [r.n, r.v.route, r.v.source, r.v.votes, r.v.costUsd], [1, "direct", "model", undefined, 0.001]); }
+    { const r = await go(["plan"]);
+      t("三问:第一次 plan ⇒ 只调一次", [r.n, r.v.route, r.v.source, r.v.votes], [1, "plan", "model", undefined]); }
+    { const r = await go(["fail"]);
+      t("三问:第一次读不出(fallback)⇒ 不再问,只调一次", [r.n, r.v.route, r.v.source, r.v.votes], [1, "criteria", "fallback", undefined]); }
+    { const r = await go(["criteria", "direct", "direct"]);
+      t("三问:criteria + direct + direct ⇒ direct / model;票、合计花费记下;理由取 direct 那一票",
+        [r.n, r.v.route, r.v.source, r.v.votes, r.v.costUsd, r.v.reason.startsWith("桩理由2:direct"), r.v.voteDetail?.map((d) => [d.route, d.source, d.costUsd]), typeof r.v.ms],
+        [3, "direct", "model", ["criteria", "direct", "direct"], 0.006, true, [["criteria", "model", 0.001], ["direct", "model", 0.002], ["direct", "model", 0.003]], "number"]); }
+    { const r = await go(["criteria", "criteria", "direct"]);
+      t("三问:criteria + criteria + direct ⇒ criteria;理由取第一票", [r.n, r.v.route, r.v.source, r.v.votes, r.v.reason.startsWith("桩理由1:criteria")], [3, "criteria", "model", ["criteria", "criteria", "direct"], true]); }
+    { const r = await go(["criteria", "direct", "criteria"]);
+      t("三问:criteria + direct + criteria ⇒ criteria(顺序不影响)", [r.v.route, r.v.votes], ["criteria", ["criteria", "direct", "criteria"]]); }
+    { const r = await go(["criteria", "direct", "plan"]);
+      t("三问:后两次里有一次 plan ⇒ plan;理由取 plan 那一票", [r.n, r.v.route, r.v.source, r.v.votes, r.v.reason.startsWith("桩理由3:plan")], [3, "plan", "model", ["criteria", "direct", "plan"], true]); }
+    { const r = await go(["criteria", "fail", "fail"]);
+      t("三问:后两次读不出 ⇒ 按 criteria 算 ⇒ criteria / model;花费只合计读得到的;明细里记 fallback",
+        [r.n, r.v.route, r.v.source, r.v.votes, r.v.costUsd, r.v.voteDetail?.map((d) => d.source)], [3, "criteria", "model", ["criteria", "criteria", "criteria"], 0.001, ["model", "fallback", "fallback"]]); }
+    { const r = await go(["criteria", "direct", "fail"]);
+      t("三问:criteria + direct + 读不出 ⇒ criteria", [r.v.route, r.v.votes], ["criteria", ["criteria", "direct", "criteria"]]); }
+    { const r = await go(["criteria", "direct", "direct"], { model: "sonnet" });
+      t("三问:三次问的是同一个模型、同一句话", [r.calls.map((c) => c.model), r.calls.map((c) => c.instruction === "给 README 加一行用法"), r.v.model], [["sonnet", "sonnet", "sonnet"], [true, true, true], "sonnet"]); }
+    { const a = await go(["criteria"], { noModel: true }), b = await go(["criteria"], { instruction: "把新版部署到服务器" });
+      t("三问:--no-model、规则命中 ⇒ 不调桩", [a.n, a.v.source, b.n, b.v.source], [0, "fallback", 0, "rule"]); }
+    t("三问:verdictRow 带上 votes;没有时为 null", [verdictRow({ route: "direct", votes: ["criteria", "direct", "direct"] }).votes, verdictRow({ route: "direct" }).votes], [["criteria", "direct", "direct"], null]);
+  }
+  // ── 配置:executorSettingSources 原样透传(批 316)──
+  { const d = fs.mkdtempSync(path.join(os.tmpdir(), "batch-triage-conf-"));
+    try {
+      fs.writeFileSync(path.join(d, TRIAGE_CONFIG_FILE), JSON.stringify({ executorSettingSources: "project,local" }));
+      const c1 = readTriageConfig(d);
+      fs.writeFileSync(path.join(d, TRIAGE_CONFIG_FILE), JSON.stringify({ executorSettingSources: ["怪", 1] }));
+      const c2 = readTriageConfig(d);
+      fs.writeFileSync(path.join(d, TRIAGE_CONFIG_FILE), JSON.stringify({ model: "sonnet" }));
+      const c3 = readTriageConfig(d);
+      t("配置:executorSettingSources 给了 ⇒ 原样(不校验类型);没给 ⇒ null;都不产生「认不出的键」提示",
+        [c1.executorSettingSources, c2.executorSettingSources, c3.executorSettingSources, readTriageConfig(null).executorSettingSources, [...c1.notes, ...c2.notes, ...c3.notes].some((n) => /认不出的键/.test(n)), c1.error],
+        ["project,local", ["怪", 1], null, null, false, null]);
+    } finally { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* 清不掉不判 */ } }
+  }
+
   // ── 端到端:临时 git 仓 + 假 claude,把本脚本当子进程跑 ──
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "batch-triage-st-"));
   try {
@@ -451,10 +548,22 @@ async function selfTest() {
 
     { const r = run(["--instruction", "把新版部署到服务器", "--batch", "b-rule"], { reply: "direct\n不该被问到" });
       t("端到端:规则命中 ⇒ plan / rule,不调模型,退出 0,末行是结果行", [r.code, r.res.route, r.res.source, r.res.ruleHits, r.calls.length, r.res.model], [0, "plan", "rule", ["server", "deploy"], 0, null]); }
-    for (const [reply, route] of [["direct\n只加一行", "direct"], ["plan\n要动线上", "plan"], ["criteria\n要写检查", "criteria"], ["```\nDIRECT\n小\n```", "direct"]]) {
+    for (const [reply, route] of [["direct\n只加一行", "direct"], ["plan\n要动线上", "plan"], ["```\nDIRECT\n小\n```", "direct"]]) {
       const r = run(["--instruction", "给 README 加一行用法"], { reply });
-      t(`端到端:模型答「${reply.replace(/\n/g, "⏎")}」⇒ ${route} / model,花费有读数`, [r.code, r.res.route, r.res.source, r.res.model, r.res.costUsd, r.calls.length], [0, route, "model", "haiku", 0.0012, 1]);
+      t(`端到端:模型答「${reply.replace(/\n/g, "⏎")}」⇒ ${route} / model,花费有读数,只调一次`, [r.code, r.res.route, r.res.source, r.res.model, r.res.costUsd, r.calls.length, r.res.votes], [0, route, "model", "haiku", 0.0012, 1, null]);
     }
+    // 批 316 起「判 criteria」要再问两次:原来那条「答 criteria ⇒ criteria、调一次」改成调三次、花费三次合计
+    { const r = run(["--instruction", "给 README 加一行用法"], { reply: "criteria\n要写检查" });
+      t("端到端:模型三次都答 criteria ⇒ criteria / model,调三次,花费三次合计", [r.code, r.res.route, r.res.source, r.res.model, r.res.costUsd, r.calls.length, r.res.votes], [0, "criteria", "model", "haiku", 0.0036, 3, ["criteria", "criteria", "criteria"]]); }
+    { const r = run(["--instruction", "在 README 末尾加一行,说明怎么跑测试", "--batch", "b-vote"], { replies: [{ reply: "criteria\n要写检查", cost: 0.001 }, { reply: "direct\n只加一行", cost: 0.002 }, { reply: "direct\n一处改动", cost: 0.003 }] });
+      const row = readLedger(A).filter((x) => x && x.batch === "b-vote").pop();
+      t("端到端:criteria 后再问两次都答 direct ⇒ direct / model;调三次、问的是同一句话;票与合计花费进结果行和账",
+        [r.code, r.res.route, r.res.source, r.calls.length, r.calls.map((c) => c.stdin.includes("在 README 末尾加一行")), r.res.votes, r.res.costUsd, /只加一行/.test(r.res.reason || ""), row?.votes, row?.route, row?.costUsd],
+        [0, "direct", "model", 3, [true, true, true], ["criteria", "direct", "direct"], 0.006, true, ["criteria", "direct", "direct"], "direct", 0.006]); }
+    { const r = run(["--instruction", "加个功能"], { replies: [{ reply: "criteria\nx" }, { reply: "direct\nx", code: 3 }, { reply: "direct\nx", code: 3 }] });
+      t("端到端:criteria 后两次非零退出 ⇒ 按 criteria 算 ⇒ criteria / model", [r.code, r.res.route, r.res.source, r.calls.length, r.res.votes], [0, "criteria", "model", 3, ["criteria", "criteria", "criteria"]]); }
+    { const r = run(["--instruction", "加个功能"], { replies: [{ reply: "criteria\nx" }, { reply: "我觉得挺好" }, { reply: "plan\n碰线上" }] });
+      t("端到端:criteria + 乱答 + plan ⇒ plan / model", [r.res.route, r.res.source, r.calls.length, r.res.votes], ["plan", "model", 3, ["criteria", "criteria", "plan"]]); }
     { const r = run(["--instruction", "给 README 加一行用法"], { reply: "direct\n小" });
       const a = r.calls[0]?.argv || [], at = (f) => (a.includes(f) ? a[a.indexOf(f) + 1] : null);
       t("端到端:调用形——-p、--model haiku、--max-turns 1、--output-format json、--tools 空串、提示词走 stdin",
