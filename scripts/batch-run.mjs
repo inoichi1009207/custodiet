@@ -18,7 +18,9 @@
 //   node --no-warnings scripts/batch-run.mjs --self-test           临时 git 仓 + 真 batch-goal + 按剧本行事的假 claude
 // 退出码:0 = 已关账;10 = 停下了(交接已写);2 = 拒绝发车(什么都没起);1 = 内部错误(尽量也写交接)。
 // stdout 最后一行恒为 `BATCH_RUN_RESULT=<JSON>`(键:batch status reason reasonCode stage rounds acceptRounds costUsd
-//   sessionId worktree branch handoff ruler pushed notes triage settingSources)。进度信息一律写 stderr。
+//   sessionId worktree branch handoff ruler pushed notes triage settingSources finalMessage)。进度信息一律写 stderr。
+//   (批 318)验收读裁决读这一次拉起主线上的全部助手正文(每条取最后一次出现;取不到正文 ⇒ 只看 result);
+//   关账或停下时把最后一次拉起的最后一条助手消息原样存进 `<批号>-final.md`,结果行的 finalMessage 是它的路径。
 //   (批 316)每次拉起数流式输出里的 permission_denied 事件,记进拉起记录的 denied;有就进回修提示、交接、notes——只是信息,不改判定。
 //
 // 分流(批 309,判词见 batch-triage.mjs):发车前检查的最后一步。
@@ -45,7 +47,7 @@
 //   不碰闸引擎文件:batch-goal / codex-run / install-config 只 import 或走命令行。
 //
 // 运行面(都在 `<主树>/.claude/.batch-run/`,gitignore):`<批号>.json`(运行状态,原子写;status running 且 pid 活着即为锁,
-//   同时只跑一个)、`<批号>-r<k>.log`(第 k 次拉起的 stdout/stderr)、`<批号>-judge.log`、`<批号>-handoff.md`、`runs.jsonl`(每次运行一行)。
+//   同时只跑一个)、`<批号>-r<k>.log`(第 k 次拉起的 stdout/stderr)、`<批号>-judge.log`、`<批号>-handoff.md`、`<批号>-final.md`、`runs.jsonl`(每次运行一行)。
 //
 // 测试接缝(只给自测用):BATCH_RUN_CLAUDE_BIN(指定 claude 可执行文件;以 .mjs / .js 结尾时用本 node 跑它)、
 //   BATCH_RUN_CODEX_JOB_ROOT(codex-run 作业台账目录,缺省同 codex-run 的 JOB_ROOT)、BATCH_RUN_POLL_MS(轮询外审作业的间隔)。
@@ -234,7 +236,7 @@ export function porcelainIssues(text) {
   return { tracked, untracked };
 }
 
-/** 从执行会话最后一条消息里取逐条裁决。每个条件取**最后一次**出现;全角 / 半角冒号都认,全角数字归一。
+/** 从验收读的正文里取逐条裁决(0.17.4 起是这一次拉起主线上的全部助手正文,见 launchTexts)。每个条件取**最后一次**出现;全角 / 半角冒号都认,全角数字归一。
  *  返回 { verdicts:[{n,verdict,why?}](n 个都齐、都可用时才完整), problems:[不过项文字] }。纯函数。 */
 export function parseVerdicts(text, n) {
   const s = String(text || "").replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
@@ -255,6 +257,35 @@ export function parseVerdicts(text, n) {
     else verdicts.push({ n: k, verdict: "不适用", why: why.slice(0, 300) });
   }
   return { verdicts: problems.length ? [] : verdicts, problems };
+}
+
+/** 一个流式事件 ⇒ 主线助手正文的文字块 [{ id, text }](不是主线 assistant 事件 ⇒ [])。
+ *  主线 = 不带 parent_tool_use_id(子代理的事件带它,子代理写的裁决不算)。形状照真跑日志:每个内容块一条 assistant 事件,
+ *  同一条消息的块共用 message.id。纯函数。 */
+export function mainTextsOf(ev) {
+  if (!ev || typeof ev !== "object" || ev.type !== "assistant" || ev.parent_tool_use_id) return [];
+  const id = typeof ev.message?.id === "string" ? ev.message.id : null;
+  const out = [];
+  for (const b of Array.isArray(ev.message?.content) ? ev.message.content : []) if (b && b.type === "text" && typeof b.text === "string" && b.text.trim()) out.push({ id, text: b.text });
+  return out;
+}
+/** 一次拉起的主线正文块 + 最后一条 result 的文字 ⇒ { verdictText, finalText }(批 318)。
+ *  verdictText:验收读裁决的正文 = 这次拉起主线上的全部助手正文按先后连起来(parseVerdicts 每条取最后一次出现);
+ *    result 的文字和最后一条消息不同时接在最后(形状有变时不丢它)。取不到正文块 ⇒ 只用 result 的文字(0.17.3 的做法)。
+ *  finalText:最后一条消息(同一 message.id 的连续文字块合成一条);取不到正文块 ⇒ result 的文字;都空 ⇒ null。纯函数。 */
+export function launchTexts(blocks, resultText) {
+  const res = String(resultText ?? "");
+  const msgs = [];
+  for (const b of blocks || []) {
+    const last = msgs[msgs.length - 1];
+    if (last && b.id && last.id === b.id) last.text += "\n" + b.text;
+    else msgs.push({ id: b.id, text: b.text });
+  }
+  if (!msgs.length) return { verdictText: res, finalText: res.trim() ? res : null };
+  const finalText = msgs[msgs.length - 1].text;
+  const parts = msgs.map((m) => m.text);
+  if (res.trim() && res.trim() !== finalText.trim()) parts.push(res);
+  return { verdictText: parts.join("\n"), finalText };
 }
 
 /** 外审结果件 ⇒ pass / fail / unknown:只认**最后一个非空行**的固定结论(「不用再审」/「要改」);两样都有、都没有、占位 ⇒ unknown。 */
@@ -365,7 +396,7 @@ function constraintLines(C) {
     "",
     "## 收尾要求",
     "- 改动全部提交,做到工作树干净(新文件要先 `git add`)。",
-    `- 有可见成果:\`node --no-warnings "${BG_FWD}" --outcome "<成果一句话>"\`;做了决定:\`node --no-warnings "${BG_FWD}" --decision "<决定一句话>"\`。`,
+    `- 有可见成果:\`node --no-warnings "${BG_FWD}" --outcome "<成果一句话>"\`;做了决定:\`node --no-warnings "${BG_FWD}" --decision "<决定一句话>"\`(那句话别以 \`--\` 开头,会被当成漏写了值而拒收)。`,
     `- 随时可以自查:\`node --no-warnings "${BG_FWD}" --dry-check\`(只跑登记的检查,不结清)。`,
     `- 最后一条消息末尾逐条写:\`条件N:达成\` / \`条件N:未达成:<理由>\` / \`条件N:不适用:<理由>\`(N = 1…${C.o.conds.length},每条一行)。`,
     "- 你结束后,发车脚本会重跑上面的检查、看工作树干不干净、读你写的逐条裁决;不过就回到这个会话让你回修。",
@@ -498,12 +529,13 @@ function runClaude({ bin, args, cwd, input, log, deadlineAt, env, onPid, keepStd
     out.write(`# batch-run ${new Date().toISOString()} bin=${bin.how} args=${args.join(" ")}\n`);
     let settled = false, killed = false, result = null, buf = "", all = "", spawnError = null, timer = null, hit = null, child = null, graceTimer = null, killStuck = null;
     const denials = [];   // 批 316:工具调用被权限检查拒掉的事件(只是信息)
+    const texts = [];     // 批 318:主线上助手正文的文字块 [{ id, text }](验收读裁决、留最后一条消息用)
     const done = (code) => {
       if (settled) return; settled = true;
       if (timer) clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);
       if (buf) onLine(buf);
-      out.end(() => resolve({ code, killed, result, spawnError, watch: hit, killStuck, ms: Date.now() - t0, stdout: all, denials }));
+      out.end(() => resolve({ code, killed, result, spawnError, watch: hit, killStuck, ms: Date.now() - t0, stdout: all, denials, texts }));
     };
     // 看守命中或到截止时间 ⇒ 杀进程树;杀的动作发出去后进程迟迟不退(或根本杀不了)⇒ 宽限到了就不再等:
     //   松开它的管道与引用(否则本进程退不出去),按已经定下的原因停,并把「这个进程可能还活着」交给上层写进交接。
@@ -527,6 +559,7 @@ function runClaude({ bin, args, cwd, input, log, deadlineAt, env, onPid, keepStd
       let o;
       try { o = JSON.parse(s); } catch { return; /* 不是整行 JSON */ }
       if (o && o.type === "result") result = o;
+      texts.push(...mainTextsOf(o));
       const dn = denialOf(o);
       if (dn) denials.push(dn);
       if (!watch || hit || settled) return;
@@ -578,7 +611,7 @@ function stateOf(C) {
     caps: { maxTurns: o.maxTurns, maxBudgetUsd: o.maxBudgetUsd, capUsd: o.capUsd, deadline: new Date(C.deadlineAt).toISOString(), sameErrorLimit: o.sameErrorLimit ?? null },
     model: o.model ?? null, judgeModel: o.judgeModel, settingSources: C.settingSources ?? null, instruction: o.instruction,
     rounds: C.launches, acceptRounds: R.acceptRounds, failHistory: C.failHistory.map((f) => f.map((i) => i.kind)),
-    judge: C.judge, triage: C.triage ?? null, costUsd: round4(C.spent), merged: C.merged, pushed: R.pushed, handoff: R.handoff, ruler: R.ruler, notes: R.notes,
+    judge: C.judge, triage: C.triage ?? null, costUsd: round4(C.spent), merged: C.merged, pushed: R.pushed, handoff: R.handoff, ruler: R.ruler, notes: R.notes, finalMessage: R.finalMessage ?? null,
     startedAt: new Date(C.startMs).toISOString(), updatedAt: new Date().toISOString(),
   };
 }
@@ -587,7 +620,7 @@ function saveState(C) {
 }
 function note(C, s) { C.R.notes.push(s); say(s); }
 function emitResult(R) {
-  const keys = ["batch", "status", "reason", "reasonCode", "stage", "rounds", "acceptRounds", "costUsd", "sessionId", "worktree", "branch", "handoff", "ruler", "pushed", "notes", "triage", "settingSources"];
+  const keys = ["batch", "status", "reason", "reasonCode", "stage", "rounds", "acceptRounds", "costUsd", "sessionId", "worktree", "branch", "handoff", "ruler", "pushed", "notes", "triage", "settingSources", "finalMessage"];
   process.stdout.write(RESULT_KEY + JSON.stringify(Object.fromEntries(keys.map((k) => [k, R[k] ?? (k === "notes" ? [] : k === "pushed" ? false : null)]))) + "\n");
 }
 
@@ -668,7 +701,11 @@ async function launch(C, prompt, resume) {
   if (denied.count) say(`第 ${k} 次拉起里有 ${denied.count} 次工具调用被权限检查拒掉(${toolsText(denied.tools)};钩子改了入参 ${denied.hookRewrite} 次)`);
   C.launches.push({ k, kind: resume ? "repair" : "exec", cls: c.cls, exitCode: r.code, subtype: r.result?.subtype ?? null, isError: r.result?.is_error ?? null,
     turns: r.result?.num_turns ?? null, costUsd: costKnown ? round4(cost) : null, ms: r.ms, log: fwd(log), watch: r.watch || null, denied, ...(r.spawnError ? { spawnError: r.spawnError } : {}) });
-  C.lastResultText = String(r.result?.result ?? "");
+  // 批 318:验收只读**这一次拉起**的正文(每次拉起都整个换掉,不和更早的拉起拼):上一轮判不过的批,
+  //   不能因为更早的拉起里写过「达成」而在这一轮被放过;回修提示本来就要求把全部条件重写一遍。
+  const lt = launchTexts(r.texts, r.result?.result);
+  C.lastResultText = lt.verdictText;
+  C.lastFinalText = lt.finalText;
   R.rounds = C.launches.length; R.costUsd = round4(C.spent);
   saveState(C);
   say(`第 ${k} 次拉起结束:${c.cls}(${c.why}),累计花费 ${round4(C.spent)} 美元`);
@@ -924,10 +961,11 @@ function stuckSection(C) {
   const dn = summarizeDenials(C.launches.map((r) => r.denied));   // 批 316:只是信息;没有就不写这一行
   if (dn.count) {
     L.push(`- 被权限检查拒掉的工具调用:共 ${dn.count} 次——${C.launches.filter((r) => r.denied?.count).map((r) => `第 ${r.k} 次拉起 ${toolsText(r.denied.tools)}`).join(";")}${dn.hookRewrite ? `;其中 ${dn.hookRewrite} 次是钩子改了入参` : ""}`);
-    if (dn.hookRewrite) L.push("  - 用户级配置里有钩子改写工具入参时,auto 模式的权限分类器会拒掉改写后的调用。出路:带 `--setting-sources project,local` 重发(执行会话不加载用户级的钩子与插件;代价是用户级的规矩文件、插件、技能也不加载),或关掉那个钩子");
+    if (dn.hookRewrite) L.push("  - 用户级配置里有钩子改写工具入参时,auto 模式的权限分类器会拒掉改写后的调用。出路:带 `--setting-sources project,local` 重发(执行会话不加载用户级的设置——钩子、插件等;用户级的规矩文件 `~/.claude/CLAUDE.md` 实测照样加载),或关掉那个钩子");
   }
   L.push(`- 方向复核:${C.judge ? (C.judge.verdict ? `判「${C.judge.verdict}」` : `判不了(${C.judge.why})`) : "没拉"}`);
   L.push(`- 花费:累计 ${round4(C.spent)} 美元 / 整批上限 ${o.capUsd} 美元(单次拉起上限 ${o.maxBudgetUsd} 美元,轮数上限 ${o.maxTurns});整批截止 ${new Date(C.deadlineAt).toISOString()}`);
+  if (R.finalMessage) L.push(`- 执行会话最后一条消息(原样):${R.finalMessage}`);
   L.push(`- 执行会话号:${C.sid}`);
   L.push(`- 工作树:${fwd(C.wt)};分支:${C.branch};基分支:${C.base}(基点 ${String(C.baseCommit).slice(0, 12)})`);
   L.push(`- 已并回基分支:${C.merged ? "是(--clear 没过,批仍未结清)" : "否"};已推送:${R.pushed ? "是" : "否"}`);
@@ -937,7 +975,22 @@ function stuckSection(C) {
   if (C.judge && C.judge.text && C.judge.verdict && C.judge.verdict !== "在路上") L.push("", "### 方向复核全文", "", C.judge.text);
   return L.join("\n") + "\n";
 }
+/** 批 318:把最后一次拉起主线上的最后一条助手消息原样写进 <主树>/.claude/.batch-run/<批号>-final.md,R.finalMessage 记路径。
+ *  不解析、不提取(不猜哪句是待裁事项)。关账、停下、出错都走一次(幂等);没拉起过或那次拉起取不到正文 ⇒ null。
+ *  写不进去 ⇒ 记一行备注、null,不影响判定。 */
+function keepFinal(C) {
+  if (C.finalKept) return;
+  C.finalKept = true;
+  const { o, R } = C;
+  R.finalMessage = null;
+  const text = C.lastFinalText;
+  if (!C.launches || !C.launches.length || typeof text !== "string" || !text.trim()) return;
+  const file = path.join(C.runDir, `${o.batch}-final.md`);
+  try { fs.mkdirSync(C.runDir, { recursive: true }); fs.writeFileSync(file, text.endsWith("\n") ? text : text + "\n", "utf8"); R.finalMessage = fwd(file); say(`执行会话最后一条消息已存:${fwd(file)}`); }
+  catch (e) { note(C, `执行会话最后一条消息存不进去(${e.code || e.message}):${fwd(file)}`); }
+}
 function writeHandoff(C) {
+  keepFinal(C);
   const { o, R } = C;
   const out = path.resolve(o.handoffOut || path.join(C.runDir, `${o.batch}-handoff.md`));
   const cwd = C.wt && fs.existsSync(C.wt) ? C.wt : C.root;
@@ -952,11 +1005,12 @@ function appendRun(C) {
   const row = { at: new Date().toISOString(), batch: o.batch, status: R.status, reason: R.reason, reasonCode: R.reasonCode, stage: R.stage,
     rounds: C.launches.map((r) => ({ k: r.k, kind: r.kind, cls: r.cls, turns: r.turns, costUsd: r.costUsd, ms: r.ms, denied: r.denied?.count ?? 0 })),
     acceptRounds: R.acceptRounds, judge: C.judge ? (C.judge.verdict || "判不了") : null, watch: C.watchHit || null, triage: C.triage ?? null, costUsd: round4(C.spent),
-    model: o.model ?? null, judgeModel: o.judgeModel, settingSources: C.settingSources ?? null, sessionId: C.sid, ruler: R.ruler, pushed: R.pushed, totalMs: Date.now() - C.startMs };
+    model: o.model ?? null, judgeModel: o.judgeModel, settingSources: C.settingSources ?? null, sessionId: C.sid, ruler: R.ruler, pushed: R.pushed, finalMessage: R.finalMessage ?? null, totalMs: Date.now() - C.startMs };
   try { fs.mkdirSync(C.runDir, { recursive: true }); fs.appendFileSync(path.join(C.runDir, "runs.jsonl"), JSON.stringify(row) + "\n", "utf8"); }
   catch (e) { say(`runs.jsonl 写不进去(${e.code || e.message})`); }
 }
 function finish(C, status, exitCode) {
+  keepFinal(C);
   // 批 316:被权限检查拒掉的次数在 notes 里带一句(放在交接写完之后:交接的「卡在哪」已有自己的那一行,不重复)
   const dn = summarizeDenials((C.launches || []).map((r) => r.denied));
   if (dn.count) note(C, `执行会话里有 ${dn.count} 次工具调用被权限检查拒掉(${toolsText(dn.tools)}${dn.hookRewrite ? `;其中 ${dn.hookRewrite} 次是钩子改了入参,可试 --setting-sources project,local` : ""});只是信息,不改判定`);
@@ -1057,7 +1111,7 @@ async function runBatch(o) {
   const sidEnv = process.env.CLAUDE_CODE_SESSION_ID;
   const C = { o, R, ...pf, sid: crypto.randomUUID(), launcherSid: typeof sidEnv === "string" && /^[\w-]{8,80}$/.test(sidEnv) ? sidEnv : null,
     startMs, deadlineAt: startMs + o.deadlineMin * 60_000, spent: Number.isFinite(tv.costUsd) ? tv.costUsd : 0, triage: tv, launches: [], failHistory: [], lastItems: [], lastUnknown: [],
-    judge: null, repairs: 0, merged: false, pushedNow: false, childPid: null, armedAt: null, lastResultText: "", lastCheck: null, sessionCostSeen: null, watchHit: null, settingSources };
+    judge: null, repairs: 0, merged: false, pushedNow: false, childPid: null, armedAt: null, lastResultText: "", lastFinalText: null, finalKept: false, lastCheck: null, sessionCostSeen: null, watchHit: null, settingSources };
   R.sessionId = C.sid;
   try { return await drive(C); }
   catch (e) {
@@ -1081,14 +1135,14 @@ function statusCmd(batch) {
     let s; try { s = JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")); } catch (e) { console.log(`  ${n}:读不了(${e.code || "解析失败"})`); continue; }
     if (batch && s.batch !== batch) continue;
     const alive = s.status === "running" ? (pidAlive(s.pid) ? ",进程活着" : ",进程已不在(上次中断了)") : "";
-    console.log(`  批 ${s.batch}:${s.status}${alive} · 站 ${s.stage} · ${s.reasonCode || ""} · 拉起 ${(s.rounds || []).length} 次 · 验收 ${s.acceptRounds ?? 0} 次 · 花费 ${s.costUsd} 美元 · 会话 ${s.sessionId}`);
+    console.log(`  批 ${s.batch}:${s.status}${alive} · 站 ${s.stage} · ${s.reasonCode || ""} · 拉起 ${(s.rounds || []).length} 次 · 验收 ${s.acceptRounds ?? 0} 次 · 花费 ${s.costUsd} 美元 · 会话 ${s.sessionId}${s.finalMessage ? ` · 最后一条消息 ${s.finalMessage}` : ""}`);
     if (batch) console.log(JSON.stringify(s, null, 2));
   }
   let rows = [];
   try { rows = fs.readFileSync(path.join(dir, "runs.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { rows = []; }
   if (batch) rows = rows.filter((r) => r.batch === batch);
   if (rows.length) console.log(`── runs.jsonl 最近 ${Math.min(10, rows.length)} 行 ──`);
-  for (const r of rows.slice(-10)) console.log(`  ${r.at} 批 ${r.batch} ${r.status}(${r.reasonCode}) 拉起 ${(r.rounds || []).length} 次 验收 ${r.acceptRounds} 次 花费 ${r.costUsd} 美元${r.ruler ? ` · ${r.ruler.slice(0, 60)}` : ""}`);
+  for (const r of rows.slice(-10)) console.log(`  ${r.at} 批 ${r.batch} ${r.status}(${r.reasonCode}) 拉起 ${(r.rounds || []).length} 次 验收 ${r.acceptRounds} 次 花费 ${r.costUsd} 美元${r.ruler ? ` · ${r.ruler.slice(0, 60)}` : ""}${r.finalMessage ? ` · 最后一条消息 ${r.finalMessage}` : ""}`);
   return 0;
 }
 
@@ -1177,6 +1231,24 @@ async function selfTest() {
     { verdicts: [{ n: 1, verdict: "达成" }, { n: 2, verdict: "不适用", why: "本仓没有日记" }], problems: [] });
   { const p = parseVerdicts("条件1:达成", 2); t("裁决:缺一条 ⇒ 不过项点名缺哪条,verdicts 不给", [p.verdicts, p.problems.length, /缺条件2/.test(p.problems[0])], [[], 1, true]); }
   { const p = parseVerdicts("条件1:未达成:接口不够\n条件2:不适用", 2); t("裁决:未达成 ⇒ 不过项;不适用不带理由 ⇒ 不过项", [p.problems.length, /未达成:接口不够/.test(p.problems[0]), /没写理由/.test(p.problems[1])], [2, true, true]); }
+  { // 批 318:验收读这次拉起主线上的全部助手正文——事件 ⇒ 正文块;正文块 + result ⇒ 裁决正文与最后一条消息
+    const A1 = (id, text, parent = null, type = "text") => ({ type: "assistant", message: { id, content: [type === "text" ? { type, text } : { type, thinking: "" }] }, parent_tool_use_id: parent });
+    t("正文块(批 318):主线 text 块收下(带 message.id);子代理的、thinking、tool_use、空白文字、非 assistant ⇒ 不收",
+      [mainTextsOf(A1("m1", "甲")), mainTextsOf(A1("m1", "乙", "toolu_x")), mainTextsOf(A1("m1", "", null, "thinking")), mainTextsOf(A1("m1", "  \n")),
+        mainTextsOf({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: "Bash", input: {} }] } }), mainTextsOf({ type: "result", result: "条件1:达成" }), mainTextsOf({ type: "assistant", message: { content: [{ type: "text", text: "无号" }] } })],
+      [[{ id: "m1", text: "甲" }], [], [], [], [], [], [{ id: null, text: "无号" }]]);
+    const L1 = launchTexts([{ id: "a", text: "条件1:达成" }, { id: "b", text: "回应提示" }], "回应提示");
+    const L2 = launchTexts([{ id: "a", text: "上半" }, { id: "a", text: "下半" }], "下半");
+    const L3 = launchTexts([], "条件1:达成"), L4 = launchTexts(undefined, ""), L5 = launchTexts([{ id: "a", text: "条件1:达成" }], "条件1:未达成:后来的");
+    t("正文(批 318):裁决正文 = 全部主线正文按先后连起来;最后一条消息 = 同 id 的连续块合成一条;result 与最后一条相同不重复、不同接在最后;取不到正文 ⇒ 只用 result;都空 ⇒ null",
+      [L1.verdictText, L1.finalText, L2.finalText, L3.verdictText, L3.finalText, L4.finalText, L5.verdictText],
+      ["条件1:达成\n回应提示", "回应提示", "上半\n下半", "条件1:达成", "条件1:达成", null, "条件1:达成\n条件1:未达成:后来的"]);
+    const pv = (blocks, res) => { const p = parseVerdicts(launchTexts(blocks, res).verdictText, 2); return [p.verdicts.map((v) => v.verdict), p.problems.length]; };
+    t("正文 + 裁决(批 318):倒数第二条有裁决、最后一条没有 ⇒ 过;后一条改成未达成 ⇒ 不过;「条件1 的裁决不变」不覆盖前面合格的",
+      [pv([{ id: "a", text: "条件1:达成\n条件2:达成" }, { id: "b", text: "回应提示" }], "回应提示"),
+        pv([{ id: "a", text: "条件1:达成\n条件2:达成" }, { id: "b", text: "条件2:未达成:还差一处" }], "条件2:未达成:还差一处"),
+        pv([{ id: "a", text: "条件1:达成\n条件2:达成" }, { id: "b", text: "条件1 的裁决不变,仍是达成;条件 2 的裁决也不变" }], "x")],
+      [[["达成", "达成"], 0], [[], 1], [["达成", "达成"], 0]]); }
   t("结清被拒:补得上的拒因才回修(单个与 + 连起来的);判不了 / 对不上一类不回修;没有拒清行 ⇒ null",
     [clearRefusal("BATCH-GOAL-CLEAR-REFUSED batch=9 reason=checks-failed n=1\n拒绝结清:…"), clearRefusal("BATCH-GOAL-CLEAR-REFUSED batch=9 reason=adr-missing+diary-missing"),
       clearRefusal("BATCH-GOAL-CLEAR-REFUSED batch=9 reason=worktree-unknown"), clearRefusal("BATCH-GOAL-CLEAR-REFUSED batch=9 reason=uncommitted+obligation-unknown"),
@@ -1245,6 +1317,8 @@ async function selfTest() {
   { const C = { o: { batch: "x", instruction: "原话一字不差", conds: ["甲"], checks: [{ i: 0, cmd: "test -f a" }], finishLine: "到 a 为止" }, branch: "batch-run/x" };
     const p = execPrompt(C), r = repairPrompt(C, 2, [{ kind: "check", text: "没过" }]);
     t("提示词:执行提示含原话、条件与检查、终点线、约束与 batch-goal 绝对路径命令形", [p.includes("原话一字不差"), p.includes("条件1:甲"), p.includes("`test -f a`"), p.includes("到 a 为止"), p.includes("不跑 `batch-goal --arm` / `--clear` / `--force`"), p.includes(`"${BG_FWD}" --outcome`), p.includes("条件N:未达成:<理由>")], [true, true, true, true, true, true, true]);
+    // 批 318:登记决定的那句话以 -- 开头会被 batch-goal --decision 拒收(代码批里「--since …」这类决定 3 次里 2 次各白耗一次调用)
+    t("提示词(批 318):执行与回修提示在 --decision 那一句后提醒「那句话别以 `--` 开头」", [p.includes('--decision "<决定一句话>"`(那句话别以 `--` 开头'), r.includes('--decision "<决定一句话>"`(那句话别以 `--` 开头')], [true, true]);
     t("提示词:回修提示写明第几轮、列不过项、重申约束", [r.startsWith(`${BATCH_RUN_PROMPT_HEAD}\n回修第 2 轮,共 3 轮`), r.includes("没过"), r.includes("不推送、不合并、不切分支")], [true, true, true]);
     // 批 316:执行与回修都带「被拒、拒绝里给了钩子改写后的入参 ⇒ 原样重发一次,再拒就换办法并在收尾写明」
     t("提示词(批 316):执行与回修提示都带「钩子改写后的入参原样重发一次」那条约束", [p.includes(HOOK_RETRY_LINE), r.includes(HOOK_RETRY_LINE), HOOK_RETRY_LINE.includes("钩子改写后的入参") && HOOK_RETRY_LINE.includes("原样") && HOOK_RETRY_LINE.length < 140], [true, true, true]);
@@ -1589,7 +1663,10 @@ async function selfTestE2E(t, tmp) {
       [{ count: 2, tools: { Bash: 1, PowerShell: 1 }, hookRewrite: 2 }, 0, 2, 1, true, 1, true, 1]);
     // 批 316 审查:交接「怎么接着干」那一行带上本次的 --setting-sources(手工续接不再加载用户级钩子);没给时逐字照旧(见 ㉒ 那几条)
     t("㉓ 交接「怎么接着干」那一行带上 --setting-sources project,local",
-      [h.includes(`再 \`claude --resume ${r.res.sessionId} --setting-sources project,local\`。`)], [true]); }
+      [h.includes(`再 \`claude --resume ${r.res.sessionId} --setting-sources project,local\`。`)], [true]);
+    // 批 318:交接里钩子改写那条出路不再说「用户级的规矩文件也不加载」(实测照样加载)
+    t("㉓ 交接的钩子改写出路:写「不加载用户级的设置」「规矩文件实测照样加载」,不写「规矩文件也不加载」",
+      [h.includes("不加载用户级的设置"), h.includes("实测照样加载"), h.includes("规矩文件、插件、技能也不加载")], [true, true, false]); }
   { // 批 316 审查:没给 --setting-sources ⇒ 「怎么接着干」那一行和原来逐字相同
     let st3 = {}; try { st3 = JSON.parse(fs.readFileSync(J(RUN, "t3.json"), "utf8")); } catch { st3 = {}; }
     const h3 = (() => { try { return fs.readFileSync(st3.handoff || "", "utf8"); } catch { return ""; } })();
@@ -1615,6 +1692,51 @@ async function selfTestE2E(t, tmp) {
     t("㉔ --setting-sources 或配置的 executorSettingSources 不合法 ⇒ 退出 2、refused / usage、没起 claude、什么都不留;拒绝那段话写出路",
       [r1.code, r1.res.reasonCode, r1.calls.length, left("t24a"), r2.code, r2.res.status, r2.res.reasonCode, r2.calls.length, left("t24b"), /executorSettingSources/.test(r2.res.reason || "") && /--setting-sources/.test(r2.res.reason || "")],
       [2, "usage", 0, [false, false, false], 2, "refused", "usage", 0, [false, false, false], true]); }
+
+  // ㉕–㉚ 批 318:验收读这次拉起主线上的全部助手正文(每条条件取最后一次出现的裁决);执行会话最后一条消息留进 <批号>-final.md
+  //   形状照真跑日志:每个内容块一条 assistant 事件,同一条消息的块共用 message.id;子代理的带 parent_tool_use_id。
+  //   正文是中性的(真实转录不入仓):收尾闸只提示的项当轮送出、模型多续一轮回应它,最后一条消息里没有裁决。
+  const txt = (id, text, parent = null) => ({ type: "assistant", message: { id, content: [{ type: "text", text }] }, parent_tool_use_id: parent });
+  const think = (id) => ({ type: "assistant", message: { id, content: [{ type: "thinking", thinking: "" }] }, parent_tool_use_id: null });
+  const use = (id, i) => ({ type: "assistant", message: { id, content: [{ type: "tool_use", id: `toolu_${id}_${i}`, name: "Bash", input: { command: "true" } }] }, parent_tool_use_id: null });
+  const readF = (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return null; } };
+  const HINT_REPLY = "看到收尾提示了:新建的脚本已经有自测覆盖,这一轮不再改动。";
+  { const s1 = "脚本写好并提交了。\n条件1:达成";
+    const r = run("t25", argsFor("t25"), { steps: [{ actions: [W("t25.txt"), CM], stream: [think("m0"), use("m0", 1), txt("m1", s1), think("m2"), think("m3"), txt("m3", HINT_REPLY)], result: ok(0.05, HINT_REPLY) }] });
+    t("㉕ 裁决在倒数第二条消息、最后一条是对收尾提示的回应且不含裁决 ⇒ 一次验收就过、关账、不回修",
+      [r.code, r.res.status, r.exec.length, r.res.acceptRounds], [0, "closed", 1, 1]);
+    const fm = r.res.finalMessage;
+    const st = (() => { try { return JSON.parse(fs.readFileSync(J(RUN, "t25.json"), "utf8")); } catch { return {}; } })();
+    const sOut = spawnSync(process.execPath, ["--no-warnings", SELF, "--status", "t25"], { cwd: A, encoding: "utf8", windowsHide: true, timeout: 30_000, env });
+    t("㉙ 关账后 <批号>-final.md 在、内容是最后一条正文;结果行、运行状态、runs.jsonl 都有这个路径;--status 打印它",
+      [typeof fm === "string" && fwd(fm) === fwd(J(RUN, "t25-final.md")), (readF(fm || "") || "").trim(), st.finalMessage === fm, lastRun("t25")?.finalMessage === fm, String(sOut.stdout || "").split("\n")[0].includes(`最后一条消息 ${fm}`)],
+      [true, HINT_REPLY, true, true, true]); }
+  { const r = run("t26", argsFor("t26"), { steps: [
+    { actions: [W("t26.txt"), CM], stream: [txt("m1", "条件1:达成"), use("m2", 1), txt("m3", "又核了一遍:\n条件1:未达成:边界分支还没写")], result: ok(0.05, "又核了一遍:\n条件1:未达成:边界分支还没写") },
+    { actions: [], result: ok() }] });
+    t("㉖ 后一条消息把条件改成「未达成:理由」⇒ 以后一条为准、不过、回修(提示里带理由),回修轮写「达成」后关账",
+      [r.code, r.res.status, r.exec.length, /未达成:边界分支还没写/.test(r.exec[1]?.stdin || "")], [0, "closed", 2, true]); }
+  { const r = run("t27", argsFor("t27"), { steps: [{ actions: [W("t27.txt"), CM], stream: [txt("m1", "条件1:达成"), think("m2"), txt("m3", "条件1 的裁决不变,仍是达成。")], result: ok(0.05, "条件1 的裁决不变,仍是达成。") }] });
+    t("㉗ 最后一条写「条件1 的裁决不变」(不是裁决格式)⇒ 不认它、也不覆盖前面那条合格的 ⇒ 一次过", [r.code, r.res.status, r.exec.length], [0, "closed", 1]); }
+  { const r = run("t28", argsFor("t28"), { steps: [
+    { actions: [W("t28.txt"), CM], stream: [use("m1", 1), txt("s1", "子代理的回件。\n条件1:达成", "toolu_m1_1"), txt("m2", "做完了。")], result: ok(0.05, "做完了。") },
+    { actions: [], result: ok() }] });
+    t("㉘ 只有子代理正文里有裁决 ⇒ 不算、缺裁决、回修一轮", [r.code, r.res.status, r.exec.length, /\(verdict\)\n缺条件1/.test(r.exec[1]?.stdin || "")], [0, "closed", 2, true]); }
+  { // 上一轮判不过的批,不能因为更早的拉起里写过「达成」而在这一轮被放过:每次验收只读这一次拉起的正文
+    const r = run("t30", argsFor("t30"), { steps: [
+      { actions: [], stream: [txt("m1", "条件1:达成")], result: ok(0.05, "条件1:达成") },
+      { actions: [W("t30.txt"), CM], stream: [txt("m2", "补上了文件并提交。")], result: ok(0.05, "补上了文件并提交。") },
+      { actions: [], result: ok() }] });
+    t("㉚ 第 1 次拉起写了「达成」但检查没过;回修那次拉起没写裁决 ⇒ 仍判缺裁决、再回修一轮(不拿第 1 次的「达成」放过)",
+      [r.code, r.res.status, r.exec.length, /\(verdict\)\n缺条件1/.test(r.exec[2]?.stdin || ""), /\(check\)/.test(r.exec[2]?.stdin || "")], [0, "closed", 3, true, false]); }
+  { // 流式输出里没有助手正文(① 只有 tool_use)⇒ 退回只看 result;final.md 存的就是 result 的文字。停下的批也留;没拉起过 ⇒ null
+    let st1 = {}; try { st1 = JSON.parse(fs.readFileSync(J(RUN, "t1.json"), "utf8")); } catch { st1 = {}; }
+    let st3 = {}; try { st3 = JSON.parse(fs.readFileSync(J(RUN, "t3.json"), "utf8")); } catch { st3 = {}; }
+    const h3 = (() => { try { return fs.readFileSync(st3.handoff || "", "utf8"); } catch { return ""; } })();
+    const r10 = run("t10d", ["--batch", "t10d", "--instruction", "x", "--cond", "甲"], null);
+    t("㉚ 流式输出里没有助手正文 ⇒ 退回只看 result(① 一次过);final.md 存 result 的文字;停下的批(③)也留、交接里写路径;没拉起过 ⇒ finalMessage 为 null",
+      [st1.status, (readF(st1.finalMessage || "") || "").trim(), (readF(st3.finalMessage || "") || "").trim(), !!st3.finalMessage && h3.includes(st3.finalMessage), r10.res.status, r10.res.finalMessage],
+      ["closed", "条件1:达成", "条件1:达成", true, "refused", null]); }
 }
 
 // ── 入口 ──────────────────────────────────────────────────────────────────────────────
