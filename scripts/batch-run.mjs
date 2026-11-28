@@ -338,7 +338,8 @@ export function summarizeDenials(list) {
   return out;
 }
 const toolsText = (tools) => Object.entries(tools || {}).map(([k, n]) => `${k}×${n}`).join("、");
-export const HOOK_RETRY_LINE = "工具调用被拒、而拒绝的话里给出了钩子改写后的入参时:下一条原样照那份入参重发一次,别自己另改参数;再被拒就换个办法,并在收尾里写明被拒的是什么。";
+export const HOOK_RETRY_LINE = "工具调用被拒、而拒绝的话里给出了钩子改写后的入参时:下一条原样照那份入参重发一次,别自己另改参数;再被拒就换个办法,并在收尾里写明哪一次调用被拒、拒绝的原话。";
+// 0.17.2:原结尾「写明被拒的是什么」命中收尾闸 ND 的提问正则(「是什么」),无头会话里 ND 当轮提示、模型多续一轮;改写,意思不变
 
 // ── 提示词 ────────────────────────────────────────────────────────────────────────────
 function condLines(o) {
@@ -1139,6 +1140,9 @@ process.stdout.write(lines.join("\n") + "\n");
 process.exit(step.code ?? 0);
 `;
 
+// 收尾闸 ND 的提问正则,抄自 scripts/lib/gate-rules.mjs 的 ND_Q(那边没导出;闸引擎文件不改)。
+//   只给自测用:钉住发车脚本自己写死的提示词不命中它。闸那边改了要跟——自测里有一条逐字比对,两边不一致就红。
+const ND_Q_COPY = /((?:到底)?(?<!报的|出的)(?:是什么|是啥)(?!原因|问题|情况|回事|时候|导致|造成|引起|引发|让|使得|毛病|错误|报错|故障|状况|状态|异常|情形)|什么意思|啥意思|什么东西)/;
 async function selfTest() {
   const T0 = Date.now();
   let pass = 0, fail = 0;
@@ -1245,7 +1249,22 @@ async function selfTest() {
     const r3 = repairPrompt(Cd({ count: 3, tools: { Bash: 2, PowerShell: 1 }, hookRewrite: 3 }), 2, [{ kind: "check", text: "没过" }]);
     t("提示词(批 316):上一轮没被拒 ⇒ 回修提示与没有拒绝记录时逐字相同;被拒 3 次 ⇒ 恰好一段,写次数、工具名、钩子改写、做法",
       [r0 === r, r3.split("被权限检查拒掉").length - 1, r3.includes("上一轮有 3 次工具调用被权限检查拒掉"), r3.includes("Bash×2"), r3.includes("PowerShell×1"), r3.includes("3 次是钩子改了入参"), r3.split(HOOK_RETRY_LINE).length - 1 >= 2],
-      [true, 1, true, true, true, true, true]); }
+      [true, 1, true, true, true, true, true]);
+    // 批 316b(0.17.2):发车脚本自己写死的提示词句子不许命中收尾闸 ND 的提问正则——无头会话里只提示的项当轮送出,
+    //   模型会为它多续一轮(0.17.1 的「……写明被拒的是什么」实撞:e1–e4 四次执行会话各多一轮)。
+    //   夹具里的用户原话与条件是中性的,命中只可能来自脚本自己的句子;调用方给的原话命中 ND 不归这条管。
+    const Cj = { ...C, wt: os.tmpdir(), baseCommit: "0000000", spent: 0.01, lastCheck: "没过", R: { acceptRounds: 2 },
+      launches: [{ k: 1, kind: "exec", cls: "done", turns: 3, costUsd: 0.01 }, { k: 2, kind: "repair", cls: "done", turns: 2, costUsd: 0.01 }],
+      failHistory: [[{ kind: "check", text: "没过" }], [{ kind: "check", text: "没过" }]] };
+    const vp = parseVerdicts("条件2:不适用", 3).problems.map((x) => ({ kind: "verdict", text: x }));
+    const fixed = { exec: p, repair: repairPrompt(C, 1, [{ kind: "check", text: "没过" }, ...vp]), repairDenied: r3, judge: judgeInput(Cj) };
+    t("提示词(批 316b):脚本自己拼的执行提示、回修提示(含「有拒绝事件」那一段)、方向复核输入都不命中闸 ND 的提问正则",
+      Object.fromEntries(Object.entries(fixed).map(([k, s]) => [k, (String(s).match(ND_Q_COPY) || [null])[0]])),
+      { exec: null, repair: null, repairDenied: null, judge: null });
+    // 那份正则是抄的(gate-rules.mjs 没导出它,闸引擎文件本批不许改):闸那边改了要跟——这条在两边不一致时变红
+    const gr = (() => { try { return fs.readFileSync(path.join(HERE, "lib", "gate-rules.mjs"), "utf8"); } catch { return ""; } })();
+    const src = (/^const ND_Q = \/(.*)\/;\s*$/m.exec(gr) || [])[1] ?? null;
+    t("提示词(批 316b):自测里抄的 ND_Q 与 scripts/lib/gate-rules.mjs 里的逐字相同(闸那边改了,这里要跟着改)", src, ND_Q_COPY.source); }
   { // 批 316:认「工具调用被权限检查拒掉」——以真实日志里的事件形状为准(type system / subtype permission_denied)
     const ev = (tool, msg) => ({ type: "system", subtype: "permission_denied", tool_name: tool, tool_use_id: "toolu_x", decision_reason_type: "classifier", decision_reason: "Classifier unavailable", message: msg });
     const HOOK = "The server-side auto mode classifier gave no verdict for Bash: a hook changed this call's input after auto mode reviewed it, so the review does not cover what would run. The hook produced this input: {\"command\":\"true\",\"timeout\":10000}. In your next response, issue the Bash call once more with exactly that input";
