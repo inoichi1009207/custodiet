@@ -2401,6 +2401,14 @@ export function recordReviewArrivals(entries, sid, o = {}) {
   return w.ok ? { added: rows.length } : { added: 0, error: w.error };
 }
 
+/** 批 317:收尾钩子里「落到场记录」与「跑规则」的先后(唯一实现,run() 调它)。先落账、再跑规则:P 的判定事实
+ *  (ctx.reviewFacts)是惰性的,runRules 里 P 判时才读到场记录 ⇒ 同一次收尾刚到的回件,这一次的提示里就不再说缺。
+ *  record 为 null(离线 / 自测 / 回放)⇒ 只跑规则;record 自己出声,它抛错也不影响规则。 */
+export function recordThenRun(rules, eCtx, record) {
+  if (typeof record === "function") { try { record(); } catch { /* 记账失败只出声(record 自己写 stderr),不影响规则 */ } }
+  return runRules(rules, eCtx);
+}
+
 let _trackedCache;
 /** D56:PreToolUse 实测的「写之前是否已存在」记录。
  *  由 `hook-guard` 在写发生**之前**用 `existsSync` 量出来并追加,收尾侧只读不写。
@@ -2967,19 +2975,21 @@ export function run(transcriptPath, ctx = {}) {
       //   管规则的那道闸自己没接线。
       //   代价:19 条规则的结构检查,每轮一次,微秒级。
       const inv = validateRules(RULES);
-      const eFindings = runRules(RULES, eCtx);
+      // 批 313:到场记录(只在生产形态 `live`;离线 / 自测 / 回放不落)。扫**整份转录**:晚到的钩子版本也能从同一会话补记
+      //   (猎手在合并前派出、那时跑的是旧钩子)。认法与去重见 recordReviewArrivals;写不了只出声,不影响闸。
+      // 批 317:先落账、再跑规则(见 recordThenRun)——原先在 runRules 之后落账,同一次收尾的 P 提示还按落账前的记录说「缺」。
+      const eFindings = recordThenRun(RULES, eCtx, live ? () => {
+        try {
+          const rr = recordReviewArrivals(_allEntriesCache, ctx.sessionId);
+          if (rr.error) process.stderr.write("LEDGER-WRITE-FAILED(.review-ledger): " + rr.error + "\n");
+        } catch (e) { try { process.stderr.write("LEDGER-WRITE-FAILED(.review-ledger): " + safeErrMsg(e) + "\n"); } catch { /* 空 */ } }
+      } : null);
       if (inv.length) {
         eFindings.unshift({ id: "INV", block: true,
           msg: `**规则表装载期不变量不成立**(${inv.length} 条):\n` +
             inv.slice(0, 6).map((x) => `      · ${x}`).join("\n") +
             `\n      这不是某一轮的问题,是**规则表自身坏了** —— 先修它,别继续跑。` });
       }
-      // 批 313:到场记录(只在生产形态 `live`;离线 / 自测 / 回放不落)。扫**整份转录**:晚到的钩子版本也能从同一会话补记
-      //   (猎手在合并前派出、那时跑的是旧钩子)。认法与去重见 recordReviewArrivals;写不了只出声,不影响闸。
-      if (live) try {
-        const rr = recordReviewArrivals(_allEntriesCache, ctx.sessionId);
-        if (rr.error) process.stderr.write("LEDGER-WRITE-FAILED(.review-ledger): " + rr.error + "\n");
-      } catch (e) { try { process.stderr.write("LEDGER-WRITE-FAILED(.review-ledger): " + safeErrMsg(e) + "\n"); } catch { /* 空 */ } }
       // ── 批 299 / 299b:写入三态观测落账(287 设计 2.5;判法见 clipboard/299b-design.md)。**只落账**:不进 eFindings、不碰 ctx、
       //   任何规则都不读它 ⇒ 判决不变(回放新增 0、解除 0)。只在实时主 Stop 跑(SubagentStop 走文件末尾自己的分支,不到这里;
       //   离线回放 / 自测不带 live)。动作区间由 write-state 的 collectInterval 从**整份转录**里收(起点 = 「上一次放行的 Stop 之后」与「最后一条用户亲口消息」中较早者,见 299b-design 5c-②;整份转录有任何坏行即不完整);
@@ -5136,6 +5146,22 @@ function selfTest() {
             hp("313 落账:没有候选 ⇒ 不起 git、不读台账(info 都不要)", recordReviewArrivals([ag("t9", "_gate-bypass-hunter", `红队 ${ENG}`), note("t9")], "s", { ledger: tmpL }).added, 0);
             hp("313 落账:台账写不了 ⇒ 带 error,不抛", typeof recordReviewArrivals(es, "s", { ...o, ledger: path.dirname(tmpL) }).error, "string");
           } finally { try { fs.rmSync(path.dirname(path.dirname(tmpL)), { recursive: true, force: true }); } catch { /* 无 */ } }
+          // 批 317:同一次收尾里先落到场记录、再出 P 的提示(0.17.0 合并后第一次收尾:补记了 12 行,同一次的提示仍说缺两只猎手)
+          const tmpL2 = path.join(os.tmpdir(), `review-ledger-317-${process.pid}`, ".claude", ".review-ledger.jsonl");
+          try {
+            const PR = RULES.find((r) => r.id === "P");
+            const es = [ag("t1", "_gate-bypass-hunter", `红队 ${ENG} --fp ${FP}`), note("t1"), ag("t2", "_gate-false-block-hunter", `回放 ${ENG} --base 81daf57 --fp ${FP}`), note("t2")];
+            const o = { info: { top: "/repo", main: "/repo" }, ledger: tmpL2, resolveRev: () => "8".repeat(40), fpOfRev: () => FP2 };
+            const facts = () => ({ mode: "worktree", current: { fp: FP, files: { [ENG]: "1".repeat(40) } }, accepted: [FP2], lastBaseline: { fp: FP2, files: { [ENG]: "2".repeat(40) } },
+              rows: readLedger(tmpL2).rows, jobs: { root: "/repo", list: [{ id: "J317", state: "done", exitCode: 0, threadId: "thread-317", resultAt: 1764300000000, top: "/repo", gateFp: FP }] }, install: null });
+            const turnE = [{ type: "assistant", message: { content: [{ type: "text", text: "改了闸。" }, { type: "tool_use", name: "WebSearch", input: { query: "同类做法" } }] } }];
+            const before = readLedger(tmpL2).rows.length;
+            const f = recordThenRun([PR], buildCtx(turnE, { reviewFacts: facts }), () => recordReviewArrivals(es, "sess-317", o));
+            hp("317:回件刚到(到场记录原本为空)⇒ 同一次收尾先记上,这一次的 P 提示不再说缺两只猎手",
+              [before, readLedger(tmpL2).rows.length, f.filter((x) => x.id === "P").map((x) => String(x.msg).split("\n")[0]).join(" | ")], [0, 2, ""]);
+            const f2 = recordThenRun([PR], buildCtx(turnE, { reviewFacts: () => ({ ...facts(), rows: [] }) }), () => { throw new Error("台账坏了"); });
+            hp("317:记账抛错 ⇒ 规则照跑、提示照出(缺格照说)", f2.some((x) => x.id === "P" && /红队猎手/.test(String(x.msg))), true);
+          } finally { try { fs.rmSync(path.dirname(path.dirname(tmpL2)), { recursive: true, force: true }); } catch { /* 无 */ } }
         }
         // 批 281:外来批判定(isForeignBatch)
         {
