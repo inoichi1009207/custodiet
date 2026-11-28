@@ -301,6 +301,15 @@ export function latestPerSlug(jobs) {
 // 执行会话加载哪几层设置:`claude --setting-sources <逗号分隔>`(user / project / local)。只做形状校验,不合法 ⇒ 用法错误拒绝发车。
 export const SETTING_SOURCES = Object.freeze(["user", "project", "local"]);
 /** 合法 ⇒ 段间空白去掉后的串;不合法 / 非字符串 / 空段 ⇒ 抛。纯函数。 */
+/** batch-triage.json 的 executorSettingSources:字符串照 checkSettingSources;数组(SDK 里同名设置就是数组)⇒ 元素都是字符串且非空时
+ *  按逗号拼起来再走同一个校验;元素不是字符串 / 空数组 ⇒ 抛。纯函数。 */
+export function settingSourcesFromConfig(v) {
+  if (Array.isArray(v)) {
+    if (!v.length || v.some((x) => typeof x !== "string")) throw new Error(`写成数组时每个元素要是字符串(${SETTING_SOURCES.join(" / ")} 之一),且至少一个,得到 ${JSON.stringify(v)}`);
+    return checkSettingSources(v.join(","));
+  }
+  return checkSettingSources(v);
+}
 export function checkSettingSources(v) {
   if (typeof v !== "string") throw new Error(`要是逗号分隔的字符串(每段是 ${SETTING_SOURCES.join(" / ")} 之一,比如 project,local),得到 ${JSON.stringify(v)}`);
   const parts = v.split(",").map((s) => s.trim());
@@ -917,7 +926,8 @@ function stuckSection(C) {
   L.push(`- 工作树:${fwd(C.wt)};分支:${C.branch};基分支:${C.base}(基点 ${String(C.baseCommit).slice(0, 12)})`);
   L.push(`- 已并回基分支:${C.merged ? "是(--clear 没过,批仍未结清)" : "否"};已推送:${R.pushed ? "是" : "否"}`);
   if (R.notes.length) { L.push("- 备注:"); for (const n of R.notes) L.push(`  - ${n}`); }
-  L.push(`- 怎么接着干:进工作树 \`cd "${fwd(C.wt)}"\`,再 \`claude --resume ${C.sid}\`。批 ${o.batch} 没有结清,工作树与分支都留着。`);
+  // 批 316 审查:这次用了 --setting-sources ⇒ 续接也带上(否则手工续接会重新加载用户级钩子、又被拒);没用 ⇒ 逐字照旧
+  L.push(`- 怎么接着干:进工作树 \`cd "${fwd(C.wt)}"\`,再 \`claude --resume ${C.sid}${C.settingSources ? ` --setting-sources ${C.settingSources}` : ""}\`。批 ${o.batch} 没有结清,工作树与分支都留着。`);
   if (C.judge && C.judge.text && C.judge.verdict && C.judge.verdict !== "在路上") L.push("", "### 方向复核全文", "", C.judge.text);
   return L.join("\n") + "\n";
 }
@@ -1022,7 +1032,7 @@ async function runBatch(o) {
   //   配置里的值不合法 ⇒ 按用法错误拒绝发车(在分流之前:不花钱、什么都不留)。命令行给了就不看配置里的值。
   let settingSources = o.settingSources ?? null;
   if (settingSources === null && conf.executorSettingSources != null) {
-    try { settingSources = checkSettingSources(conf.executorSettingSources); }
+    try { settingSources = settingSourcesFromConfig(conf.executorSettingSources); }
     catch (e) {
       R.status = "refused"; R.reasonCode = "usage";
       R.reason = `${TRIAGE_CONFIG_FILE} 的 executorSettingSources ${e.message}。出路:改好这个键(或删掉它),或在命令行带 --setting-sources <值> 覆盖它`;
@@ -1252,6 +1262,10 @@ async function selfTest() {
         (() => { try { parseCli(["--batch", "x", "--instruction", "做", "--setting-sources", "user", "--setting-sources", "local"]); return "ok"; } catch { return "throw"; } })(),
         parseCli(["--batch", "x", "--instruction", "做"]).settingSources],
       ["project,local", "user", "project,local", "throw", "throw", "throw", "throw", undefined]);
+    const cfg = (v) => { try { return settingSourcesFromConfig(v); } catch { return "throw"; } };
+    t("配置(批 316 审查):executorSettingSources 认数组写法——数组拼成逗号串再校验;元素不是字符串 / 不在三个词里 / 空数组 ⇒ 抛;字符串照旧",
+      [cfg(["project", "local"]), cfg(["user"]), cfg(["project", "bogus"]), cfg(["project", 1]), cfg([]), cfg("project,local"), cfg("nope")],
+      ["project,local", "user", "throw", "throw", "throw", "project,local", "throw"]);
     t("配置(批 316):checkSettingSources 合法 ⇒ 归一后的串;不合法 / 非字符串 ⇒ 抛", [checkSettingSources("local,project"), (() => { try { checkSettingSources(["project"]); return "ok"; } catch { return "throw"; } })(), (() => { try { checkSettingSources(""); return "ok"; } catch { return "throw"; } })()], ["local,project", "throw", "throw"]); }
   { // 批 316:拒绝那段话里不出双句号(理由本身以句号结尾时)
     const P0 = parseCli(["--batch", "x", "--instruction", "做"]);
@@ -1543,7 +1557,21 @@ async function selfTestE2E(t, tmp) {
     t("㉓ 被拒 2 次 ⇒ 拉起记录有次数、工具名、钩子改写;回修提示、交接、notes 里各出现一次",
       [st.rounds?.[0]?.denied, st.rounds?.[1]?.denied?.count, row?.rounds?.[0]?.denied, repairStdin.split(DENY).length - 1, repairStdin.includes("上一轮有 2 次工具调用被权限检查拒掉"),
         h.split(DENY).length - 1, h.includes("Bash×1") && h.includes("PowerShell×1"), r.res.notes.filter((n) => n.includes(DENY)).length],
-      [{ count: 2, tools: { Bash: 1, PowerShell: 1 }, hookRewrite: 2 }, 0, 2, 1, true, 1, true, 1]); }
+      [{ count: 2, tools: { Bash: 1, PowerShell: 1 }, hookRewrite: 2 }, 0, 2, 1, true, 1, true, 1]);
+    // 批 316 审查:交接「怎么接着干」那一行带上本次的 --setting-sources(手工续接不再加载用户级钩子);没给时逐字照旧(见 ㉒ 那几条)
+    t("㉓ 交接「怎么接着干」那一行带上 --setting-sources project,local",
+      [h.includes(`再 \`claude --resume ${r.res.sessionId} --setting-sources project,local\`。`)], [true]); }
+  { // 批 316 审查:没给 --setting-sources ⇒ 「怎么接着干」那一行和原来逐字相同
+    let st3 = {}; try { st3 = JSON.parse(fs.readFileSync(J(RUN, "t3.json"), "utf8")); } catch { st3 = {}; }
+    const h3 = (() => { try { return fs.readFileSync(st3.handoff || "", "utf8"); } catch { return ""; } })();
+    t("㉒ 没给 --setting-sources ⇒ 交接「怎么接着干」那一行逐字照旧(不带这个选项)",
+      [h3.includes(`再 \`claude --resume ${st3.sessionId}\`。批 t3 没有结清`), h3.includes("--setting-sources")], [true, false]); }
+  { // 批 316 审查:配置里写成数组 ⇒ 认
+    fs.writeFileSync(J(A, TRIAGE_CONFIG_FILE), JSON.stringify({ executorSettingSources: ["project", "local"] }));
+    const r = run("t23b", argsFor("t23b"), { steps: [{ actions: [W("t23b.txt"), CM], result: ok() }] });
+    fs.rmSync(J(A, TRIAGE_CONFIG_FILE), { force: true });
+    t("㉓ 配置里 executorSettingSources 写成数组 [\"project\",\"local\"] ⇒ 照收,执行会话带 --setting-sources project,local,关账",
+      [r.code, r.res.status, valAfter(r.exec[0]?.argv || [], "--setting-sources"), r.res.settingSources], [0, "closed", "project,local", "project,local"]); }
   { // 配置给了、命令行没给 ⇒ 用配置的
     fs.writeFileSync(J(A, TRIAGE_CONFIG_FILE), JSON.stringify({ executorSettingSources: "project" }));
     const r = run("t23", argsFor("t23"), { steps: [{ actions: [W("t23.txt"), CM], result: ok() }] });

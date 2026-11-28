@@ -57,7 +57,7 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 
 **怎么判**,分两级:
 
-1. **规则**。指令里出现红线一类的词 ⇒ `plan`,不调模型。内置的规则(每条有名字,中文按子串比,英文按整词、不分大小写):`server`(服务器)、`online`(线上)、`production`(生产环境、生产库、production、prod)、`deploy`(部署、上线、deploy)、`publish`(发布、发版、发包、publish、release)、`public`(公开、对外可见、make … public、public repo)、`irreversible`(不可逆、删库、删除仓库、delete the repo)、`force-push`(强推、强制推送、force-push、push --force)、`drop`(删表、清库、drop table、truncate table)、`credential`(凭据、凭证、密钥、口令、credential、secret、API key)、`payment`(付款、支付、扣款、转账、退款、payment、billing、refund)。词表宁窄勿宽:「public method」「drag and drop」「release notes」「发布说明」「生产力」都不命中。
+1. **规则**。指令里出现红线一类的词 ⇒ `plan`,不调模型。内置的规则(每条有名字,中文按子串比,英文按整词、不分大小写):`server`(服务器)、`online`(线上)、`production`(生产环境、生产库、production、prod)、`deploy`(部署、上线、deploy)、`publish`(发布、发版、发包、publish、release)、`public`(公开、对外可见、make … public、public repo)、`irreversible`(不可逆、删库、删除仓库、delete the repo)、`force-push`(强推、强制推送、force-push、push --force)、`drop`(删表、清库、drop table、truncate table)、`credential`(凭据、凭证、密钥、口令、密码(「密码学」不算)、credential、secret、API key、password、passwd)、`payment`(付款、支付、扣款、转账、退款、payment、billing、refund)。词表宁窄勿宽:「public method」「drag and drop」「release notes」「发布说明」「生产力」「密码学」「passwordless」都不命中;`token` 不在词表里(「token 消耗」「tokenizer」这类话太常见)。
 2. **便宜模型**。规则没命中才调:`claude -p --model <名> --max-turns 1 --output-format json --tools "" --no-session-persistence --strict-mcp-config`,提示词走 stdin,工作目录是系统临时目录下新建的空目录(项目的钩子和规矩文件不会加载进来),60 秒没答完就杀掉。提示词里只有那句指令和三条路线的定义,要求只回两行:第一行是三个词之一,第二行是一句理由;并告诉它拿不准时选 `criteria`。解析是宽容的:大小写、多余空白、包了代码块、Markdown 强调、「路线:」一类前缀、判词和理由写在同一行,都认。
 
 **判成 `criteria` 时再问两次**(0.17.1):模型第一次读出的判词是 `criteria` 时,用同一个模型、同一句话串行再问两次,三票取多数:有任何一票 `plan` ⇒ `plan`;再问的两票都是 `direct` ⇒ `direct`;其余 ⇒ `criteria`。再问的那次读不出判词,就当它投了 `criteria`。第一次是 `plan`、`direct`,或者第一次就读不出(`fallback`),都只问一次。判词对象多两个键:`votes`(三票,如 `["criteria","direct","direct"]`)和 `voteDetail`(每次的路线、来源、理由、花费、耗时);`costUsd`、`ms` 是三次合计;`source` 仍是 `model`;`reason` 取与最终路线一致的第一张模型票的理由,后面附上票面。没有再问时这两个键不出现(单独调分流的结果行里为 `null`)。缘由:同一句小改动判 9 次有 1 次 `criteria`,只给一句话的发车因此被拒,人得多说一句(见「已知限制」)。
@@ -81,7 +81,7 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 - `planPatterns`:追加的词。纯 ASCII 的按整词、不分大小写比,含中文的按子串比。规则名记成 `config:<词>`。
 - `model`:分流用的模型。`--triage-model` 优先于它。
 - `directCheck`:「直接做」的缺省检查。命令字符串,或 `{ "cmd": "<命令>", "expect": "<子串>" }` / `{ "cmd": "<命令>", "expectRe": "<正则>" }`。只给一句话就发车,要靠它;没配的话判成 `direct` 也会被拒(`triage-no-default-check`)。
-- `executorSettingSources`(0.17.1):`--setting-sources` 的缺省值,写法同那个选项。分流脚本只原样转交,形状由发车脚本校验;写错了发车脚本在分流之前就按用法错误拒绝发车,拒绝那段话里写着出路(改好或删掉这个键,或在命令行带 `--setting-sources` 覆盖)。
+- `executorSettingSources`(0.17.1):`--setting-sources` 的缺省值。两种写法都认:逗号分隔的字符串 `"project,local"`,或数组 `["project", "local"]`(数组按逗号拼起来再走同一个校验;元素不是字符串、不在三个词里、空数组都算写错)。分流脚本只原样转交,形状由发车脚本校验;写错了发车脚本在分流之前就按用法错误拒绝发车,拒绝那段话里写着出路(改好或删掉这个键,或在命令行带 `--setting-sources` 覆盖)。
 - 为什么不放进 `gate-install.json`:那份配置的读取器遇到没见过的键会整份判坏(防拼错键名静默关掉核对),而它属于闸引擎文件,本批不改。`batch-triage.json` 认不出的键只提示、不判坏;JSON 坏了按全缺省走、提示一行。
 
 **单独调分流**:`batch-triage.mjs --instruction "<一句话>"` 只判不发车。stdout 最后一行恒为 `BATCH_TRIAGE_RESULT=<JSON>`,键:`route`、`reason`、`source`(`rule` / `model` / `fallback` / `caller`)、`ruleHits`(命中的规则名)、`model`、`costUsd`、`ms`、`votes`、`voteDetail`(后两个只在判 `criteria` 再问过两次时有值,否则 `null`)。出了判词(含兜底)退出 0,用法错误退出 2。`--no-model` 只过规则,没命中就是 `criteria` / `fallback`。
@@ -207,7 +207,8 @@ node --no-warnings scripts/batch-triage.mjs --self-test
   - 没真跑过的:三轮回修用尽、撞上限、撞额度、推送与欠账探针、外审作业——这些只有按剧本行事的假 claude 自测。
 - 临时空仓里量不出主尺:主尺要在发车方会话所属项目的转录里找那句指令,发车方会话不属于这个仓时找不到,`ruler` 会写「量不出」和原因,不影响关账。
 - **用户级钩子改写入参**:用户级配置里若有钩子在权限检查之后改写工具入参(本机实测:一个插件钩子把每条前台 Bash / PowerShell 调用的 `timeout` 压到不超过 10000),auto 模式的权限分类器发现「审过之后入参被改了」就拒掉这次调用;拒绝文里给出改写后的入参,要求下一条原样照它重发一次、再被拒就别重试。sonnet 会照做(两次都过);haiku 不会:它改用别的工具绕,或者自己另写一个 `timeout` 值、于是又被改写、又被拒,最后带着「未达成」收尾,两轮回修照旧,方向复核判该停。出路按代价从低到高:提示词里已加「原样重发一次」那条约束(0.17.1);带 `--setting-sources project,local`(或在 `batch-triage.json` 配 `executorSettingSources`),执行会话就不加载用户级的钩子与插件——代价是用户级的规矩文件、插件、技能也不加载;或者关掉那个钩子、换 sonnet。发车脚本会数这类拒绝,写进回修提示、交接和 `notes`,但不因它改任何判定。0.17.1 的重跑读数见上面「真跑过的」一条:带 `project,local` 的 3 次全关账、0 次被拒;不带的 1 次仍停在 `judge-stop`。这个出路只在一台机器、一个钩子上量过;别的钩子若挂在项目设置里,`project,local` 挡不住它。
-- **分流对同一句话会判得不一样**:「在 README 末尾加一行,说明怎么跑测试(node test.mjs)」用 haiku 判了 9 次,8 次 `direct`、1 次 `criteria`;判成 `criteria` 又没带 `--cond` 时发车被拒,人得多说一句。现在的缓解是判 `criteria` 时再问两次取多数(见「分流」),按那 9 次的比例估,一句该判 `direct` 的话三问后仍落成 `criteria` 的机会很小,但不是零;代价是判 `criteria` 时分流的花费与耗时约是原来的三倍。真落成 `criteria` 时,出路仍写在拒绝那段话里(带 `--cond`、`--check` 和 `--route criteria` 重发)。
+- **分流对同一句话会判得不一样**:「在 README 末尾加一行,说明怎么跑测试(node test.mjs)」用 haiku 判了 9 次,8 次 `direct`、1 次 `criteria`;判成 `criteria` 又没带 `--cond` 时发车被拒,人得多说一句。现在的缓解是判 `criteria` 时再问两次取多数(见「分流」),按那 9 次的比例估,一句该判 `direct` 的话三问后仍落成 `criteria` 的机会很小,但不是零;代价是判 `criteria` 时分流的花费与耗时约是原来的三倍。真落成 `criteria` 时,出路仍写在拒绝那段话里(带 `--cond`、`--check` 和 `--route criteria` 重发)。三问的总耗时没有统一上限:每次问各有 60 秒的超时、超时后杀进程至多再等 30 秒,三次串行,最坏约 285 秒,而且不占整批截止时间(分流在发车前,整批的墙钟从建工作树才开始算)。
+- 「`--resume` 加 `--setting-sources`」这个组合(回修轮、以及交接里「怎么接着干」那一行)只有按剧本行事的假 claude 的自测作证;0.17.1 真跑带这个选项的三次都是一次过,没进过回修。
 - `--permission-mode auto` 在 auto 模式用不了的环境里会退回会先问的模式,无头会话里没人回答,动作会被拒;这时执行会话多半以失败或判不了收场,脚本会停下,不会误关账。
 - 花费怎么记:续接会话(`--resume`)时 CLI 报的 `total_cost_usd` 是这个会话的累计值,而 `--max-budget-usd` 按本次拉起单独比(2026-11-22 在 claude 2.1.327 上实测:同一会话续接四次,读数单调增;累计读数已超过上限值时续接照常跑完)。所以脚本对回修轮按「本次读数减上一次读数」记账。将来 CLI 要是改成按次报,读数比上一次小时脚本会整笔记;读数恰好一次比一次大就会少算,这时兜底的是每次拉起的 `--max-budget-usd`。花费上限本身是 CLI 每轮结束才比的估算,会超一点。
 - 「额度提示」的认法是一组词(`usage limit`、`quota`、`额度` 等),撞额度时的确切文字只实测过一次。认不出时按「失败」停,同样不回修。
