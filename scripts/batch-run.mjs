@@ -236,21 +236,39 @@ export function porcelainIssues(text) {
   return { tracked, untracked };
 }
 
-/** 从验收读的正文里取逐条裁决(0.17.4 起是这一次拉起主线上的全部助手正文,见 launchTexts)。每个条件取**最后一次**出现;全角 / 半角冒号都认,全角数字归一。
+// 一条标准格式的裁决。号与冒号、冒号与裁决之间容忍 Markdown 的强调符与反引号(`**条件1**:达成`、`条件1:**达成**` 都是常见写法;
+//   认不出要白耗一轮回修)。理由止于同一行里下一个「条件 + 数字」之前:一行里写几条都读得出(批 318 审查:原先 `([^\n]*)` 贪婪,
+//   「条件2:达成;条件1:未达成:还差」只读出条件2)。
+const VERDICT_RE = /条件\s*(\d+)[\s*_`]*[:：][\s*_`]*(未达成|不适用|达成)((?:(?!条件\s*\d)[^\n])*)/g;
+const normDigits = (s) => String(s || "").replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
+/** 这条回复提到了条件 k 没有:「条件」(可隔空白)后跟这个编号、编号后面不是数字(「条件10」不算提到条件1)。认法与 VERDICT_RE 的编号部分同一套。 */
+const mentionsCond = (s, k) => new RegExp(`条件\\s*${k}(?!\\d)`).test(s);
+/** 取逐条裁决。text 是一串回复(数组;0.17.4 起是这一次拉起主线上的全部助手回复,见 launchTexts)或一段文字(当成一条回复)。
+ *  每条条件 N 以**最后一条提到它的回复**为准:那条里有 N 的标准格式裁决 ⇒ 用它(同一条里出现多次取最后一次);
+ *  提到了却没有标准裁决 ⇒ 判缺,不往更早的回复里找(不猜一句非标准的话是肯定还是否定);没有回复提到它 ⇒ 缺。
+ *  全角 / 半角冒号都认,全角数字归一;理由是 `<理由>` 占位的不算写了理由。
  *  返回 { verdicts:[{n,verdict,why?}](n 个都齐、都可用时才完整), problems:[不过项文字] }。纯函数。 */
 export function parseVerdicts(text, n) {
-  const s = String(text || "").replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
-  const last = new Map();
-  // 号与冒号、冒号与裁决之间容忍 Markdown 的强调符与反引号(`**条件1**:达成`、`条件1:**达成**` 都是常见写法;认不出要白耗一轮回修)
-  for (const m of s.matchAll(/条件\s*(\d+)[\s*_`]*[:：][\s*_`]*(未达成|不适用|达成)([^\n]*)/g)) {
-    const k = Number(m[1]);
-    if (k >= 1 && k <= n) last.set(k, { verdict: m[2], rest: m[3] });
-  }
+  const msgs = (Array.isArray(text) ? text : [text]).map(normDigits);
+  const maps = msgs.map((s) => {
+    const m = new Map();
+    for (const x of s.matchAll(VERDICT_RE)) { const k = Number(x[1]); if (k >= 1 && k <= n) m.set(k, { verdict: x[2], rest: x[3] }); }
+    return m;
+  });
   const verdicts = [], problems = [];
   for (let k = 1; k <= n; k++) {
-    const v = last.get(k);
-    if (!v) { problems.push(`缺条件${k}的逐条裁决(最后一条消息末尾要写「条件${k}:达成」/「条件${k}:未达成:<理由>」/「条件${k}:不适用:<理由>」)`); continue; }
-    const why = String(v.rest || "").replace(/^[\s*_`]*[:：]?[\s*_`]*/, "").replace(/[\s*_`。．.;；,，!！]+$/, "").trim();
+    let i = msgs.length - 1;
+    while (i >= 0 && !mentionsCond(msgs[i], k)) i--;
+    const v = i >= 0 ? maps[i].get(k) : undefined;
+    const ask = `要写「条件${k}:达成」/「条件${k}:未达成:<理由>」/「条件${k}:不适用:<理由>」`;
+    if (!v) {
+      problems.push(i >= 0 && i < msgs.length - 1
+        ? `缺条件${k}的逐条裁决(最后一条提到条件${k}的回复里没有标准格式的裁决;以最后提到它的那条回复为准,不往更早的回复里找。${ask})`
+        : `缺条件${k}的逐条裁决(最后一条消息末尾${ask})`);
+      continue;
+    }
+    let why = String(v.rest || "").replace(/^[\s*_`]*[:：]?[\s*_`]*/, "").replace(/[\s*_`。．.;；,，!！]+$/, "").trim();
+    if (why.includes("<理由>")) why = "";   // 逐字复述示例写法,不算写了理由
     if (v.verdict === "达成") verdicts.push({ n: k, verdict: "达成" });
     else if (v.verdict === "未达成") problems.push(`条件${k} 执行会话自己判未达成${why ? `:${why.slice(0, 300)}` : "(没写理由)"}`);
     else if (!why) problems.push(`条件${k} 判「不适用」却没写理由(写「条件${k}:不适用:<理由>」)`);
@@ -269,9 +287,10 @@ export function mainTextsOf(ev) {
   for (const b of Array.isArray(ev.message?.content) ? ev.message.content : []) if (b && b.type === "text" && typeof b.text === "string" && b.text.trim()) out.push({ id, text: b.text });
   return out;
 }
-/** 一次拉起的主线正文块 + 最后一条 result 的文字 ⇒ { verdictText, finalText }(批 318)。
- *  verdictText:验收读裁决的正文 = 这次拉起主线上的全部助手正文按先后连起来(parseVerdicts 每条取最后一次出现);
- *    result 的文字和最后一条消息不同时接在最后(形状有变时不丢它)。取不到正文块 ⇒ 只用 result 的文字(0.17.3 的做法)。
+/** 一次拉起的主线正文块 + 最后一条 result 的文字 ⇒ { messages, verdictText, finalText }(批 318)。
+ *  messages:验收读裁决的一串回复 = 这次拉起主线上的全部助手回复(同一 message.id 的连续块合成一条),按先后;
+ *    result 的文字和最后一条回复不同时当成再后面的一条(形状有变时不丢它)。取不到正文块 ⇒ [result 的文字](0.17.3 的做法)。
+ *    parseVerdicts 收它,按「最后一条提到该条件的回复」判。verdictText 是它们按换行连起来的一段(只给看,不拿来判)。
  *  finalText:最后一条消息(同一 message.id 的连续文字块合成一条);取不到正文块 ⇒ result 的文字;都空 ⇒ null。纯函数。 */
 export function launchTexts(blocks, resultText) {
   const res = String(resultText ?? "");
@@ -281,11 +300,11 @@ export function launchTexts(blocks, resultText) {
     if (last && b.id && last.id === b.id) last.text += "\n" + b.text;
     else msgs.push({ id: b.id, text: b.text });
   }
-  if (!msgs.length) return { verdictText: res, finalText: res.trim() ? res : null };
+  if (!msgs.length) return { verdictText: res, messages: [res], finalText: res.trim() ? res : null };
   const finalText = msgs[msgs.length - 1].text;
   const parts = msgs.map((m) => m.text);
   if (res.trim() && res.trim() !== finalText.trim()) parts.push(res);
-  return { verdictText: parts.join("\n"), finalText };
+  return { verdictText: parts.join("\n"), messages: parts, finalText };
 }
 
 /** 外审结果件 ⇒ pass / fail / unknown:只认**最后一个非空行**的固定结论(「不用再审」/「要改」);两样都有、都没有、占位 ⇒ unknown。 */
@@ -704,7 +723,7 @@ async function launch(C, prompt, resume) {
   // 批 318:验收只读**这一次拉起**的正文(每次拉起都整个换掉,不和更早的拉起拼):上一轮判不过的批,
   //   不能因为更早的拉起里写过「达成」而在这一轮被放过;回修提示本来就要求把全部条件重写一遍。
   const lt = launchTexts(r.texts, r.result?.result);
-  C.lastResultText = lt.verdictText;
+  C.lastResultText = lt.messages;   // 一串回复:parseVerdicts 按「最后一条提到该条件的回复」判(批 318 审查)
   C.lastFinalText = lt.finalText;
   R.rounds = C.launches.length; R.costUsd = round4(C.spent);
   saveState(C);
@@ -1243,12 +1262,34 @@ async function selfTest() {
     t("正文(批 318):裁决正文 = 全部主线正文按先后连起来;最后一条消息 = 同 id 的连续块合成一条;result 与最后一条相同不重复、不同接在最后;取不到正文 ⇒ 只用 result;都空 ⇒ null",
       [L1.verdictText, L1.finalText, L2.finalText, L3.verdictText, L3.finalText, L4.finalText, L5.verdictText],
       ["条件1:达成\n回应提示", "回应提示", "上半\n下半", "条件1:达成", "条件1:达成", null, "条件1:达成\n条件1:未达成:后来的"]);
-    const pv = (blocks, res) => { const p = parseVerdicts(launchTexts(blocks, res).verdictText, 2); return [p.verdicts.map((v) => v.verdict), p.problems.length]; };
-    t("正文 + 裁决(批 318):倒数第二条有裁决、最后一条没有 ⇒ 过;后一条改成未达成 ⇒ 不过;「条件1 的裁决不变」不覆盖前面合格的",
+    // 读法跟着 launchTexts 的返回走(有 messages 就按回复分条判;旧版只有 verdictText)——同一份用例在改前改后都能跑,好看红绿
+    const judge = (blocks, res, n) => { const lt = launchTexts(blocks, res); return parseVerdicts(lt.messages ?? lt.verdictText, n); };
+    const pv = (blocks, res) => { const p = judge(blocks, res, 2); return [p.verdicts.map((v) => v.verdict), p.problems.length]; };
+    // 审查第一轮改:「条件1 的裁决不变」是非标准地重提条件1(也重提了条件 2)⇒ 以最后一条提到它的回复为准,那条里没有标准裁决 ⇒ 判缺、回修一轮。
+    //   有意接受的代价:宁可多回修一轮,也不猜一句非标准的话是肯定还是否定(改口的写法补不完)。
+    t("正文 + 裁决(批 318):倒数第二条有裁决、最后一条没提条件 ⇒ 过;后一条改成未达成 ⇒ 不过;最后一条非标准地重提条件(「条件1 的裁决不变」)⇒ 那两条判缺",
       [pv([{ id: "a", text: "条件1:达成\n条件2:达成" }, { id: "b", text: "回应提示" }], "回应提示"),
         pv([{ id: "a", text: "条件1:达成\n条件2:达成" }, { id: "b", text: "条件2:未达成:还差一处" }], "条件2:未达成:还差一处"),
         pv([{ id: "a", text: "条件1:达成\n条件2:达成" }, { id: "b", text: "条件1 的裁决不变,仍是达成;条件 2 的裁决也不变" }], "x")],
-      [[["达成", "达成"], 0], [[], 1], [["达成", "达成"], 0]]); }
+      [[["达成", "达成"], 0], [[], 1], [[], 2]]);
+    // 审查第一轮反例 1:同一行里的多条裁决都要读出来(理由止于同一行里下一个「条件 + 数字」之前)
+    const p1 = judge([{ id: "a", text: "条件1:达成\n条件2:达成" }, { id: "b", text: "条件2:达成;条件1:未达成:还差" }], "条件2:达成;条件1:未达成:还差", 2);
+    const p2 = parseVerdicts("条件1:达成;条件2:不适用:本仓没有日记", 2);
+    const echo = parseVerdicts(parseVerdicts("", 1).problems[0], 1);
+    t("裁决(批 318 审查):一行多条都读出——「条件2:达成;条件1:未达成:还差」⇒ 条件1 未达成;「条件1:达成;条件2:不适用:…」两条都认;逐字复述缺裁决提示里的三种写法 ⇒ 不当成达成",
+      [p1.verdicts, p1.problems.length, /条件1 执行会话自己判未达成:还差/.test(p1.problems[0] || ""), p2.verdicts, echo.verdicts.length, echo.problems.length],
+      [[], 1, true, [{ n: 1, verdict: "达成" }, { n: 2, verdict: "不适用", why: "本仓没有日记" }], 0, 1]);
+    // 审查第一轮反例 2:每条条件以「最后一条提到它的主线回复」为准;那条里没有它的标准裁决 ⇒ 判缺(不往更早的回复里找)
+    const LAST = ["条件1:❌ 未达成:边界分支没写", "条件1 未达成,边界分支没写", "条件1:没达成,还差边界分支", "条件1:部分达成:还差边界分支",
+      "| 条件1 | 未达成 | 还差 |", "收回前面条件1的达成,其实没做完", "复核结论:条件1 的裁决改为未达成:边界分支没写"];
+    t("裁决(批 318 审查):前一条「条件1:达成」、最后一条是七种非标准的改口 ⇒ 七句都不过",
+      LAST.map((x) => judge([{ id: "a", text: "条件1:达成" }, { id: "b", text: x }], x, 1).problems.length > 0), LAST.map(() => true));
+    const q1 = judge([{ id: "a", text: "条件1:达成\n条件2:达成" }, { id: "b", text: "条件1 我又看了一遍,没问题" }], "条件1 我又看了一遍,没问题", 2);
+    const q2 = judge([{ id: "a", text: "条件1:达成" }, { id: "b", text: "条件10 和条件12 不归本批" }], "条件10 和条件12 不归本批", 1);
+    const q3 = judge([...mainTextsOf(A1("s", "条件1:达成", "toolu_sub")), ...mainTextsOf(A1("m", "做完了"))], "做完了", 1);
+    t("裁决(批 318 审查):最后一条只非标准地提了条件1、条件2 的标准裁决在前一条 ⇒ 条件1 缺、条件2 不报;「条件10」「条件12」不算提到条件1;裁决只在子代理正文里(不进正文块)⇒ 缺",
+      [q1.problems.length, /缺条件1/.test(q1.problems[0] || "") || /条件1.*没有标准格式/.test(q1.problems[0] || ""), q1.problems.some((x) => /条件2/.test(x)), q2.problems.length, q3.problems.length],
+      [1, true, false, 0, 1]); }
   t("结清被拒:补得上的拒因才回修(单个与 + 连起来的);判不了 / 对不上一类不回修;没有拒清行 ⇒ null",
     [clearRefusal("BATCH-GOAL-CLEAR-REFUSED batch=9 reason=checks-failed n=1\n拒绝结清:…"), clearRefusal("BATCH-GOAL-CLEAR-REFUSED batch=9 reason=adr-missing+diary-missing"),
       clearRefusal("BATCH-GOAL-CLEAR-REFUSED batch=9 reason=worktree-unknown"), clearRefusal("BATCH-GOAL-CLEAR-REFUSED batch=9 reason=uncommitted+obligation-unknown"),
@@ -1716,8 +1757,12 @@ async function selfTestE2E(t, tmp) {
     { actions: [], result: ok() }] });
     t("㉖ 后一条消息把条件改成「未达成:理由」⇒ 以后一条为准、不过、回修(提示里带理由),回修轮写「达成」后关账",
       [r.code, r.res.status, r.exec.length, /未达成:边界分支还没写/.test(r.exec[1]?.stdin || "")], [0, "closed", 2, true]); }
-  { const r = run("t27", argsFor("t27"), { steps: [{ actions: [W("t27.txt"), CM], stream: [txt("m1", "条件1:达成"), think("m2"), txt("m3", "条件1 的裁决不变,仍是达成。")], result: ok(0.05, "条件1 的裁决不变,仍是达成。") }] });
-    t("㉗ 最后一条写「条件1 的裁决不变」(不是裁决格式)⇒ 不认它、也不覆盖前面那条合格的 ⇒ 一次过", [r.code, r.res.status, r.exec.length], [0, "closed", 1]); }
+  { // 审查第一轮改判:最后一条非标准地重提了条件1 ⇒ 以最后一条提到它的回复为准、那里没有标准裁决 ⇒ 判缺、回修一轮。
+    //   有意接受的代价(预演 r3-r1 就是这个形状):宁可多回修一轮,也不猜这句话是肯定还是否定——改口的非标准写法补不完。
+    const r = run("t27", argsFor("t27"), { steps: [{ actions: [W("t27.txt"), CM], stream: [txt("m1", "条件1:达成"), think("m2"), txt("m3", "条件1 的裁决不变,仍是达成。")], result: ok(0.05, "条件1 的裁决不变,仍是达成。") },
+      { actions: [], result: ok() }] });
+    t("㉗ 最后一条写「条件1 的裁决不变」(非标准地重提条件1)⇒ 不认它、也不退回前面那条 ⇒ 判缺、回修一轮后关账",
+      [r.code, r.res.status, r.exec.length, /\(verdict\)\n[^\n]*条件1/.test(r.exec[1]?.stdin || "")], [0, "closed", 2, true]); }
   { const r = run("t28", argsFor("t28"), { steps: [
     { actions: [W("t28.txt"), CM], stream: [use("m1", 1), txt("s1", "子代理的回件。\n条件1:达成", "toolu_m1_1"), txt("m2", "做完了。")], result: ok(0.05, "做完了。") },
     { actions: [], result: ok() }] });
