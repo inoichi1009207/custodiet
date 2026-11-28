@@ -57,6 +57,25 @@ export function selfTest(R) {
       const a = R.repoInfo(W), b = R.repoInfo(A);
       return [a.main === b.main, a.top !== b.top, R.ledgerFile(a) === R.ledgerFile(b), R.gateFingerprint({ dir: W }).fp === dirty];
     })(), [true, true, true, true]);
+    // 审查回件 A(批 313 r1):索引里本来是 CRLF 的闸文件 + autocrlf=true ⇒ hash-object 会归一成 LF,而 git add 照 CRLF 入库 ⇒ 两种取法恒不等
+    {
+      const D = path.join(tmp, "d");
+      fs.mkdirSync(D); g(D, "init", "-q"); g(D, "config", "core.autocrlf", "false");
+      w(D, ".gitignore", ".claude/\n"); w(D, "scripts/lib/gate-x.mjs", "export const a = 1;\r\nexport const b = 2;\r\n"); commit(D, "crlf in index");
+      g(D, "config", "core.autocrlf", "true");
+      const clean = g(D, "status", "--porcelain").stdout.trim();
+      t("313 r1 A:索引里是 CRLF + autocrlf=true + 工作树干净 ⇒ 工作树取法 == HEAD 取法", [clean, R.gateFingerprint({ dir: D }).fp === R.gateFingerprint({ dir: D, rev: "HEAD" }).fp], ["", true]);
+      w(D, "scripts/lib/gate-x.mjs", "export const a = 1;\r\nexport const b = 3;\r\n");
+      w(D, "scripts/lib/gate-y.mjs", "export const c = 1;\r\n");
+      const before = R.gateFingerprint({ dir: D }).fp;
+      const idxBefore = g(D, "ls-files", "-s").stdout;
+      commit(D, "edit");
+      t("313 r1 A:同配置下改一行、新加一个(都没提交)⇒ 与提交后的 HEAD 同值;真实索引不被动", [before === R.gateFingerprint({ dir: D, rev: "HEAD" }).fp, !idxBefore.includes("gate-y")], [true, true]);
+      w(D, "scripts/lib/gate-x.mjs", "export const a = 9;\r\n"); g(D, "add", "scripts/lib/gate-x.mjs");
+      const staged = R.gateFingerprint({ dir: D }).fp;
+      commit(D, "staged");
+      t("313 r1 A:已暂存未提交 ⇒ 与提交后的 HEAD 同值", staged, R.gateFingerprint({ dir: D, rev: "HEAD" }).fp);
+    }
     t("changedFiles:列出新旧两头", R.changedFiles({ a: "1", b: "2" }, { b: "3", c: "4" }), [{ path: "a", was: "1", now: null }, { path: "b", was: "2", now: "3" }, { path: "c", was: null, now: "4" }]);
 
     // ── 到场记录 ──
@@ -76,6 +95,30 @@ export function selfTest(R) {
     t("原样装入反例:改过一个 / 清单缺一条 / 源树不干净 / 清单坏 / 空清单 ⇒ 假",
       [R.vendoredTree(files, rd(man(), "A2\n")), R.vendoredTree({ ...files, "scripts/lib/gate-x.mjs": "z" }, rd(man())), R.vendoredTree(files, rd(man({ sourceClean: false }))),
         R.vendoredTree(files, rd("{")), R.vendoredTree({}, rd(man()))], [false, false, false, false, false]);
+    // 审查回件 B(批 313 r1):原样装入只核「相对参照变了的那些闸文件」;参照里有、现在没了 ⇒ 不算;参照取不到 ⇒ 退回整树核法
+    {
+      const OWN = "scripts/lib/gate-own.mjs";   // 安装方自己的同名件:不在清单里,本批没动它
+      const cur = { [ENG]: "x2", [ENG2]: "y", [OWN]: "o" }, ref = { [ENG]: "x1", [ENG2]: "y", [OWN]: "o" };
+      const rd2 = (m, a = "A\r\n") => (rel) => (rel === R.CUSTODIET_MANIFEST ? m : rel === ENG ? a : rel === ENG2 ? "B\n" : rel === OWN ? "mine\n" : null);
+      const cases = {
+        own: [cur, ref, rd2(man())],                                   // 只变了清单里的那一个、安装方自己的件没动 ⇒ 真
+        del: [{ [ENG]: "x2", [OWN]: "o" }, ref, rd2(man())],           // 删掉一个装进来的闸文件、剩下的一致 ⇒ 假
+        edit: [cur, ref, rd2(man(), "A2\n")],                          // 变了的那个与清单不一致 ⇒ 假
+        newOwn: [{ ...cur, "scripts/lib/gate-new.mjs": "n" }, ref, rd2(man())],   // 新加一个不在清单里的闸文件 ⇒ 假
+        dirty: [cur, ref, rd2(man({ sourceClean: false }))],
+        noRef: [cur, null, rd2(man())],                                // 参照取不到 ⇒ 整树核(OWN 不在清单)⇒ 假
+      };
+      const run = (fn) => Object.fromEntries(Object.entries(cases).map(([k, a]) => [k, fn(...a)]));
+      const want = { own: true, del: false, edit: false, newOwn: false, dirty: false, noRef: false };
+      t("313 r1 B:原样装入按「相对参照变了的闸文件」核(安装方自己的同名件不拦升级;删掉一个装进来的不算;参照取不到退回整树)", run(R.vendoredChange), want);
+      // 变异对照:退回改前两种错法,各自至少被上面一条用例逮住
+      const mutants = {
+        "整树核(安装方同名件让豁免整个失效)": (c, r, rt) => R.vendoredTree(c, rt),
+        "不看删除(删掉一个装进来的闸文件仍算原样装入)": (c, r, rt) => R.vendoredChange(c, r ? Object.fromEntries(Object.entries(r).filter(([p]) => p in c)) : r, rt),
+      };
+      t("313 r1 B 变异:两种错法各被至少一条用例逮住", Object.entries(mutants).map(([n, fn]) => [n, JSON.stringify(run(fn)) !== JSON.stringify(want)]),
+        Object.keys(mutants).map((n) => [n, true]));
+    }
 
     // ── 作业记录 ──
     const J = path.join(tmp, "jobs"); fs.mkdirSync(J);

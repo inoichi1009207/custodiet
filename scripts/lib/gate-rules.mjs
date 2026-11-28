@@ -3251,7 +3251,7 @@ const RULE_P = {
         L.push(`缺:${v.missing.map((c) => H.CELL_NAME[c] || c).join("、")}——都要落在现值指纹 ${v.fp} 上`);
         L.push(`取指纹:\`${FP_CMD}\`(审的是别的工作树就加 \`--dir <那棵工作树>\`)⇒ 打印 GATE_FP=<指纹>`);
         for (const c of v.missing) L.push(`  · ${H.cellFix(c, v, o)}`);
-        L.push("审完又改 ⇒ 指纹变,旧记录对新指纹不算;续派同一只猎手(SendMessage)时在消息里写新的 `--fp <指纹>` 也认,不必整个重跑。");
+        L.push("审完又改 ⇒ 指纹变,旧记录对新指纹不算;等猎手这一轮回件到了以后再续派(SendMessage)、消息里写新的 `--fp <指纹>` 也认,不必整个重跑(还在后台跑时续派,完成通知挂在原调用号上,不记)。");
         if (v.missing.includes("cross") && Array.isArray(v.jobs) && v.jobs.length) L.push(`看到的本仓作业记录各卡在:${v.jobs.map((j) => `${j.id} ${j.why}`).join(";")}`);
       }
       if (Array.isArray(v.soft) && v.soft.length) L.push(`跨模型通道不可用(codex 作业 ${v.soft.join("、")} 以不可用类错误失败:配额 / 429 / rate limit / 网络终态错误;超时不算)⇒ 这一格不拦:` +
@@ -3302,7 +3302,7 @@ const RULE_P = {
       const who = SHORT[h.cell] || h.cell;
       head.push(h.problem === "unbound" ? `本轮派的${who}派单没点名闸文件名 / 规则 id / diff,回件到了也不记`
         : h.problem === "base" ? `本轮派的${who}派单要只写一个合格的 \`--base <改动前的提交>\`(不能是 HEAD),现在回件到了也不记`
-        : `本轮派的${who}派单${h.problem === "fp-multi" ? "写了多个不同的 `--fp`" : "没带 `--fp <指纹>`"},回件到了也不记——取指纹 \`${FP_CMD}\`(审别的工作树加 \`--dir\`),续派(SendMessage)时在消息里补上也认`);
+        : `本轮派的${who}派单${h.problem === "fp-multi" ? "写了多个不同的 `--fp`" : "没带 `--fp <指纹>`"},回件到了也不记——取指纹 \`${FP_CMD}\`(审别的工作树加 \`--dir\`),直接重派一个带指纹的;或等它回件之后再续派(SendMessage)、消息里补上(还在后台跑时续派不记)`);
     }
     out.push(`**规则 P(只提示)**:${head.join(";") || "闸引擎审查有一项要看"}。`);
     if (v) out.push(...H.verdictLines(v, { base }));
@@ -3312,7 +3312,7 @@ const RULE_P = {
       if (h.problem === "unbound") out.push(`本轮派的${who}派单里没点名闸文件名 / 规则 id / diff ⇒ 不算这一格,回件到了也不记;重派时写上。`);
       else if (h.problem === "base") out.push(`本轮派的${who}派单里要**只写一个** \`--base <改动前的提交>\`(只认 --base 参数;不能是 HEAD,也不能是闸文件已经和现值一样的提交)⇒ 现在不合格,回件到了也不记。`);
       else out.push(`本轮派的${who}派单里${h.problem === "fp-multi" ? "写了多个不同的 `--fp`" : "没有 `--fp <指纹>`"} ⇒ 回件到了也不记。取指纹:\`${FP_CMD}\`(审别的工作树加 \`--dir <那棵工作树>\`);` +
-        "补法:续派同一只猎手(SendMessage),消息里写 `--fp <指纹>`,回件到了就记,不必整个重跑。");
+        "补法:直接重派一个带 `--fp <指纹>` 的;或等这只猎手回件之后再续派(SendMessage)、消息里写 `--fp <指纹>`,续派的回件到了就记,不必整个重跑。还在后台跑时续派,完成通知挂在原调用号上,不记。");
     }
     return out.join("\n      ");
   },

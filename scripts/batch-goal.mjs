@@ -1421,7 +1421,7 @@ function printReview(rv, g, head) {
   console.error(head);
   console.error(`  现值指纹(HEAD 那棵树的闸引擎文件):${rv.v.fp}`);
   for (const l of (rv.P ? rv.P.verdictLines(rv.v, { base: g && g.baseCommit }) : [])) console.error("  " + l);
-  console.error("  补完重跑 --clear(或先 --dry-check 看)。");
+  console.error("  补完重跑 --clear(或先 --dry-check 看)。到场记录由收尾钩子在**回合结束时**写:缺的那一格的回件如果是本回合刚到的,不用重派、也不用记误报——让本回合正常结束,下一轮重跑 --clear。");
   console.error("  认为这次拦错了(三方确实审过,只是没记进到场记录;或判据本身错了):`node --no-warnings scripts/hook-stop-closure.mjs --fp P \"<为什么拦错了>\"`,再重跑 --clear——" +
     "本批武装之后记的那笔 P 误报会让这一项放行,结清行记下它;误报记账照旧在批次结清时交盲审。");
 }
@@ -2879,8 +2879,9 @@ export async function selfTest313(t) {
     const d = dry(), c = clear();
     return [d.status, /条未过/.test(d.stderr), /reason=review-missing/.test(d.stderr), c.status, /BATCH-GOAL-CLEAR-REFUSED batch=313 reason=review-missing/.test(c.stderr),
       /缺:误拦猎手/.test(c.stderr), !/缺:[^\n]*红队猎手/.test(c.stderr), c.stderr.includes(ENG), c.stderr.includes(f), /gate-review\.mjs --gate-fp/.test(c.stderr),
-      c.stderr.includes(`--fp ${f}`), /--base/.test(c.stderr), /补完重跑 --clear/.test(c.stderr), /--fp P/.test(c.stderr), st().clearRefusedReason, st().cleared === true];
-  }), [2, true, true, 2, true, true, true, true, true, true, true, true, true, true, "review-missing", false]);
+      c.stderr.includes(`--fp ${f}`), /--base/.test(c.stderr), /补完重跑 --clear/.test(c.stderr), /--fp P/.test(c.stderr), st().clearRefusedReason, st().cleared === true,
+      /回合结束时[^]*本回合刚到[^]*下一轮重跑 --clear/.test(c.stderr)];
+  }), [2, true, true, 2, true, true, true, true, true, true, true, true, true, true, "review-missing", false, true]);
   t("313 关账:审完又改(记录绑的是改前那一版)⇒ 拒;在新指纹上补齐 ⇒ 过", box(({ arm, gate, three, fp, clear }) => {
     arm(); gate("改闸一"); three(fp()); gate("改闸二");
     const c1 = clear(); three(fp()); const c2 = clear();
@@ -2960,6 +2961,27 @@ export async function selfTest313(t) {
     commit(repo, "install+edit");
     return [clear().status];
   }), [2]);
+  // 审查回件 B(批 313 r1):原样装入按「相对参照变了的闸文件」核
+  const manifest = (o) => JSON.stringify({ sourceClean: true, files: Object.fromEntries(Object.entries(o).map(([p, b]) => [p, crypto.createHash("sha256").update(b).digest("hex")])) });
+  const ENG2 = "scripts/hook-stop-closure.mjs", OWN = "scripts/lib/gate-own.mjs";
+  t("313 r1 B:安装方自己的同名闸件不在清单里、升级只动清单里的件 ⇒ 过(原样装入)", box(({ arm, g, repo, w, commit, clear, ledger }) => {
+    w(repo, ENG, "// v1\n"); w(repo, OWN, "// 安装方自己的\n");
+    fs.mkdirSync(path.join(repo, ".claude"), { recursive: true });
+    w(repo, ".claude/custodiet-manifest.json", manifest({ [ENG]: "// v1\n" })); g(repo, "add", "-f", ".claude/custodiet-manifest.json"); commit(repo, "install v1");
+    arm();
+    w(repo, ENG, "// v2\n"); w(repo, ".claude/custodiet-manifest.json", manifest({ [ENG]: "// v2\n" })); g(repo, "add", "-f", ".claude/custodiet-manifest.json"); commit(repo, "install v2");
+    const c = clear();
+    return [c.status, baselines(rl(ledger()).rows).at(-1)?.via];
+  }), [0, "vendored"]);
+  t("313 r1 B:删掉一个装进来的闸文件、剩下的仍与清单一致 ⇒ 照要三方", box(({ arm, g, repo, w, commit, clear }) => {
+    w(repo, ENG, "// v1\n"); w(repo, ENG2, "// h1\n");
+    fs.mkdirSync(path.join(repo, ".claude"), { recursive: true });
+    w(repo, ".claude/custodiet-manifest.json", manifest({ [ENG]: "// v1\n", [ENG2]: "// h1\n" })); g(repo, "add", "-f", ".claude/custodiet-manifest.json"); commit(repo, "install");
+    arm();
+    fs.rmSync(path.join(repo, ENG2)); commit(repo, "drop one");
+    const c = clear();
+    return [c.status, /reason=review-missing/.test(c.stderr)];
+  }), [2, true]);
   t("313 出路走得通:欠审被拒后照提示记一笔 P 误报 ⇒ 重跑 --clear 放行,结清行记下那一笔的 h,基线记成 waived", box(({ arm, gate, clear, jrows, env, E, repo, ledger }) => {
     arm(); gate("改闸");
     const c1 = clear();

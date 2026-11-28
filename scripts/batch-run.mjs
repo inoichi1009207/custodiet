@@ -261,10 +261,11 @@ export function reviewVerdict(body) {
 
 /** `batch-goal --clear` 的拒清行 ⇒ { reason, repairable };没有拒清行 ⇒ null。
  *  只有执行会话自己补得上的拒因才回修:检查没过、有没提交的改动、登记的决定缺记录、登记的成果缺日记行、缺「没有决定」的声明、
- *  名下还有开着的义务、转欠账的那一行还没提交。拒因由 `+` 连起来时要**每一段**都在这张单子里。
+ *  名下还有开着的义务、转欠账的那一行还没提交、改了闸引擎文件而三方没审齐(review-missing,批 313)。拒因由 `+` 连起来时要**每一段**都在这张单子里。
  *  其余(判不了工作树 / 判不了义务、检查被改过、批身份或义务账对不上、配置在批内改坏、裁决参数不对、没有可关的批……)
  *  一律不回修——那不是再干一轮能解决的,按「判不了就停」处理(批 306 补审 codex 第 3 条)。纯函数。 */
-const CLEAR_REPAIRABLE = new Set(["checks-failed", "uncommitted", "adr-missing", "diary-missing", "no-decision", "obligation-open", "settle-uncommitted"]);
+// 批 313:加 review-missing(规则 P 的关账拒因:改了闸引擎文件、三方没在现值指纹上审齐——派猎手 / 跑 codex 就补得上)
+const CLEAR_REPAIRABLE = new Set(["checks-failed", "uncommitted", "adr-missing", "diary-missing", "no-decision", "obligation-open", "settle-uncommitted", "review-missing"]);
 export function clearRefusal(stderr) {
   const m = /BATCH-GOAL-CLEAR-REFUSED\b[^\n]*?\breason=([^\s]+)/.exec(String(stderr || ""));
   if (!m) return null;
@@ -1094,6 +1095,10 @@ async function selfTest() {
     [{ reason: "checks-failed", repairable: true }, { reason: "adr-missing+diary-missing", repairable: true },
       { reason: "worktree-unknown", repairable: false }, { reason: "uncommitted+obligation-unknown", repairable: false },
       { reason: "checks-tampered", repairable: false }, null]);
+  // 批 313:关账拒因 review-missing(规则 P:改了闸引擎文件、三方没在现值指纹上审齐)是执行会话补得上的 ⇒ 回修
+  t("结清被拒:review-missing 回修;与补得上的拒因 + 连起来也回修",
+    [clearRefusal("BATCH-GOAL-CLEAR-REFUSED batch=9 reason=review-missing"), clearRefusal("BATCH-GOAL-CLEAR-REFUSED batch=9 reason=review-missing+uncommitted")],
+    [{ reason: "review-missing", repairable: true }, { reason: "review-missing+uncommitted", repairable: true }]);
   t("花费:首次拉起整笔记;续接按会话累计读数的差额记;读数不增反降 ⇒ 整笔记",
     [launchCost(0.05, null), round4(launchCost(0.0136, 0.0118)), launchCost(0.02, 0.05), launchCost(0.05, 0.05)], [0.05, 0.0018, 0.02, 0]);
   t("裁决:Markdown 强调符夹在号、冒号、裁决之间照认,理由里的强调符剥掉",

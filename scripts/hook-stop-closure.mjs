@@ -5117,6 +5117,14 @@ function selfTest() {
             hp("313 记录:续派对回的是派单里给的 name 也认", cells([use("t1", "Agent", { subagent_type: "_gate-bypass-hunter", name: "red", prompt: `红队 ${ENG}` }), note("t1"),
               use("s1", "SendMessage", { to: "red", message: `--fp ${FP}` }), note("s1")]), `bypass:${FP}:s1`);
           }
+          {
+            // 审查回件 C2(批 313 r1):对还在后台跑的猎手续派,完成通知挂在原调用号上,不记 ⇒ 提示首行要说「重派,或等回件之后再续派」
+            const PR = RULES.find((r) => r.id === "P");
+            const f = runRules([PR], buildCtx([{ type: "assistant", message: { content: [{ type: "tool_use", name: "Agent", input: { subagent_type: "_gate-bypass-hunter", prompt: `红队 ${ENG}` } }] } }]))[0];
+            const first = String(f && f.msg).split("\n")[0];
+            hp("313 r1 C2:派单没带指纹的提示首行说「直接重派」与「回件之后再续派」,并点明后台跑时续派不记",
+              [/直接重派一个带指纹的/.test(first), /回件之后再续派/.test(first), /还在后台跑时续派不记/.test(first)], [true, true, true]);
+          }
           const tmpL = path.join(os.tmpdir(), `review-ledger-selftest-${process.pid}`, ".claude", ".review-ledger.jsonl");
           try {
             const es = [ag("t1", "_gate-bypass-hunter", `红队 ${ENG} --fp ${FP}`), note("t1"), ag("t2", "_gate-false-block-hunter", `回放 ${ENG} --base 81daf57 --fp ${FP}`), note("t2")];
