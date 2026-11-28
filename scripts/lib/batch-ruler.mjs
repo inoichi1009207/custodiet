@@ -108,6 +108,9 @@ export function classifyEntry(e) {
   if (RE_PEER.test(t)) return { human: false, kind: "peer" };
   if (RE_CMD_OUT.test(t)) return { human: false, kind: "command-output" };
   if (t.trim() && !stripReminders(t).trim()) return { human: false, kind: "system-reminder" };
+  // 批 317:本机转录里无头会话(`claude -p` / SDK)的提示词行**没有 origin**,带 promptSource / turnOrigin = "sdk"
+  //   (批 316 演练的 17 份无头转录全是这一形),原先落到下面的 legacy。归 sdk:仍算人说的(主尺计数不变,只是分项换了名字)。
+  if (e.promptSource === "sdk" || e.turnOrigin === "sdk") return { human: true, kind: "sdk" };
   if (RE_SLASH.test(t)) return { human: true, kind: "slash" };
   if (RE_BANG.test(t)) return { human: true, kind: "bang" };
   return { human: true, kind: "legacy" };

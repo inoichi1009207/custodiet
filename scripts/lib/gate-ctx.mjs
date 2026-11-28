@@ -24,6 +24,11 @@
 // CEILING: 结构化只能消灭「把别人说的话当成我做的事」这一类;
 //   判据本身写得对不对,仍要靠正反例、变异测试与外部审计。CALIBRATED=false。
 
+// 批 317:时间线 ask 项的来源(`src`)用主尺的认人口径(唯一实现)。batch-ruler 也 import 本模块的两个判定函数——
+//   互相 import 只在函数体内用到对方,ESM 的环对这种形态无害(hook-stop-closure 与 gate-rules 的环同此)。
+import { classifyEntry } from "./batch-ruler.mjs";
+/** ask 项的来源:classifyEntry 的 kind(typed / queued / sdk / slash / legacy …);判不了 ⇒ undefined(规则侧按「来源分不清」处理)。 */
+const askSrc = (e) => { try { const c = classifyEntry(e); return c && typeof c.kind === "string" ? c.kind : undefined; } catch { return undefined; } };
 
 /** 扫描输入的硬上限。理由:实测 600KB 输入使某条正则跑 43 秒,超过 hook 的 30s 超时,
  *  而**被超时杀死的 hook 不阻断** ⇒ 全部检查静默跳过。宁可截断也不能静默失效。 */
@@ -179,7 +184,7 @@ export function buildCtx(entries, extra = {}) {
    *  2026-10-11 P 删 cd 失败推断(同调用 cd 一律生效,理由见 RULE_P.commitOutsideRoot 头注),二者无消费者,随之删除。
    *  更早的 `cwdReset`(回置声明)随 P 删跨调用跟踪删除。) */
   const actions = [];
-  /** **本用户轮的时间线**(按转录顺序):`{k:"ask", v}` 用户亲口的话(开口行 / 排队消息)、`{k:"say", v}` 助理说的话、
+  /** **本用户轮的时间线**(按转录顺序):`{k:"ask", v, src}` 用户亲口的话(开口行 / 排队消息;src 见 askSrc,批 317)、`{k:"say", v}` 助理说的话、
    *  `{k:"write", v}` Write/Edit 面的写目标、`{k:"bash", v, d}` Bash/PowerShell 命令(`d` 方言 "bash"/"ps",a811daae BP-6)。被拦链上窗口前的那段(见下方补收)接在前头。
    *  立它的理由(红队 a2155edb BP-1/4/5):ND 的出路要「晚于最近一次**名词提问**」才算——旧实现窗口内的写入不分先后、
    *  窗口前只带写入不带声明、任何排队消息都当提问切。「哪句算提问」由规则自己判(句式是规则的事),这里只给顺序。 */
@@ -227,7 +232,7 @@ export function buildCtx(entries, extra = {}) {
     if (e?.type === "attachment" && e.attachment?.type === "queued_command" && e.attachment.origin?.kind === "human") {
       const q = queuedText(e.attachment.prompt);
       userText += q;
-      if (q.trim()) turnLog.push({ k: "ask", v: cleanUser(q) });
+      if (q.trim()) turnLog.push({ k: "ask", v: cleanUser(q), src: askSrc(e) });
       continue;
     }
     if (e?.type === "user") {
@@ -258,7 +263,7 @@ export function buildCtx(entries, extra = {}) {
         if (b?.type === "text" && (fromHuman || !HARNESS.test(b.text || ""))) said += (b.text || "") + "\n";
       }
       userText += said;
-      if (said.trim()) turnLog.push({ k: "ask", v: cleanUser(said) });
+      if (said.trim()) turnLog.push({ k: "ask", v: cleanUser(said), src: askSrc(e) });
       continue;
     }
     if (e?.type !== "assistant") continue;
@@ -493,7 +498,7 @@ export function buildCtx(entries, extra = {}) {
         const c = e.message?.content;
         const q = typeof c === "string" ? c + "\n" : Array.isArray(c) ? c.filter((b) => b?.type === "text").map((b) => (b.text || "") + "\n").join("") : "";
         qs.unshift(q);
-        if (q.trim()) prior.push({ k: "ask", v: cleanUser(q) });
+        if (q.trim()) prior.push({ k: "ask", v: cleanUser(q), src: askSrc(e) });
         hitBoundary = true;
         break;
       }
@@ -517,7 +522,7 @@ export function buildCtx(entries, extra = {}) {
       if (e?.type === "attachment" && e.attachment?.type === "queued_command" && e.attachment.origin?.kind === "human") {
         const q = queuedText(e.attachment.prompt);
         qs.unshift(q);
-        if (q.trim()) prior.push({ k: "ask", v: cleanUser(q) });
+        if (q.trim()) prior.push({ k: "ask", v: cleanUser(q), src: askSrc(e) });
       }
     }
     // 窗口前的话在时间上**早于**窗口内的,接在前头(SCAN_CAP 留尾不留头,先后不能颠倒)
@@ -924,6 +929,11 @@ export function selfTest() {
       buildCtx([A([txt("答")])], { priorEntries: [H("先做甲"), { type: "attachment", attachment: { type: "queued_command", prompt: [{ type: "text", text: "winget是什么?" }], origin: { kind: "human" } } }] }).userText.includes("winget"), true);
     chk("上一条用户行之前的排队消息不补",
       buildCtx([A([txt("答")])], { priorEntries: [Q("旧问 X 是什么"), H("新话"), A([txt("在做")])] }).userText.includes("旧问"), false);
+    // 批 317:ask 项带来源(主尺的认人口径);无头开场提示词(本机形:没有 origin,promptSource sdk)⇒ sdk
+    chk("317:时间线 ask 项带来源(打字 / 排队 / 无头开场 / 老形态)",
+      buildCtx([{ type: "user", origin: { kind: "human" }, promptSource: "typed", message: { content: "甲" } }, Q("乙"),
+        { type: "user", promptSource: "sdk", turnOrigin: "sdk", entrypoint: "sdk-cli", message: { content: "丙" } }, { type: "user", message: { content: "丁" } }])
+        .turnLog.filter((x) => x.k === "ask").map((x) => x.src).join(","), "typed,queued,sdk,legacy");
   }
 
   // ── 跨轮窗口:核心是**它没有把污染放回来** ────────────────────────────────

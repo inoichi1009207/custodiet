@@ -4798,17 +4798,23 @@ const RULE_ND = {
     const mask = V.noMask ? (s) => String(s || "") : (s) => maskQuoted(String(s || ""));
     const m = mask(ctx.userText).match(Q);
     if (!m) return [];
+    // 批 317:提问只认人在交互会话里打的字(含排队插话)——无头会话的开场提示词(`claude -p` 的输入、SDK 给的 prompt;
+    //   时间线 ask 项 src === "sdk",来源判法是主尺的 batch-ruler.classifyEntry)不是人在对话里问的,那里提醒名词日记只会多耗一轮。
+    //   斜杠命令展开的正文(isMeta)、命令输出本就不进 userText。取不到来源(没有时间线 / ask 项没有 src / 老形态 legacy)⇒ 照旧算问。
+    //   V.countSdk 只给变异用(无头开场提示词也当人问)。
+    const asked = (x) => x.k === "ask" && (V.countSdk || x.src !== "sdk");
+    const log = Array.isArray(ctx.turnLog) ? ctx.turnLog : null;
+    if (log && !V.countSdk && !log.some((x) => asked(x) && Q.test(mask(x.v)))) return [];
     if (V.noEscapes) return [m[1]];
     // 出路只认**晚于本轮最近一次名词提问**的动作与声明(红队 a2155edb BP-1:窗口内补了 winget 的日记、
     //   后又排队问 scoop,旧实现拿那次写入替两问一起结账;7e1392f BP-3 只在窗口前回扫里切过,窗口内没切)。
     //   时间线 `ctx.turnLog` 由 gate-ctx 按转录顺序给出(含被拦链上窗口前那段);「哪句算提问」在这里判、
     //   与上面触发用**同一个**句式与剥引文——非提问的排队消息(「顺便把 K 补上」)不切(BP-5)。
     //   没有时间线(旧调用方)⇒ 退回本轮全部动作与话(不切),与 a2155edb 之前窗口内的口径相同。
-    const log = Array.isArray(ctx.turnLog) ? ctx.turnLog : null;
     let after;
     if (log) {
       let last = -1;
-      if (!V.noCut) for (let i = 0; i < log.length; i++) if (log[i].k === "ask" && Q.test(mask(log[i].v))) last = i;
+      if (!V.noCut) for (let i = 0; i < log.length; i++) if (asked(log[i]) && Q.test(mask(log[i].v))) last = i;
       after = log.slice(last + 1);
     } else {
       after = [...(ctx.writes || []).map((v) => ({ k: "write", v })), ...(ctx.bashCmds || []).map((v, i) => ({ k: "bash", v, d: ctx.bashDialects?.[i] })), { k: "say", v: ctx.text || "" }];
@@ -4842,10 +4848,15 @@ const RULE_ND = {
     { name: "Bash 面提到日记即算动过(不看写入目标)", apply: (r) => ({ ...r, detect: (ctx) => RULE_ND.detect(ctx, { bashMention: true }) }) },
     // a2155edb BP-1:不按「最近一次名词提问」切 ⇒ 问 1 的日记替问 2 结账,必须被 `then` 正例逮住
     { name: "不按最近一次提问切(旧写入替新问题结账)", apply: (r) => ({ ...r, detect: (ctx) => RULE_ND.detect(ctx, { noCut: true }) }) },
+    // 批 317:无头会话的开场提示词也当人问 ⇒ 必须被 neg「317:同一句话是无头会话的开场提示词」逮住
+    { name: "317 无头开场提示词也当人问", apply: (r) => ({ ...r, detect: (ctx) => RULE_ND.detect(ctx, { countSdk: true }) }) },
   ],
   cases: {
     pos: [
       { user: "winget 到底是啥?", text: "winget 是 Windows 官方包管理器。" },
+      // 批 317:来源判据——交互会话里人打的字照旧提示;来源分不清(没有来源标记的老形态,即上一条)照旧提示
+      { name: "317:交互会话里人打字问「X 是什么」、日记没动 ⇒ 照旧提示", user: "winget 是什么?", userAs: "typed", text: "winget 是 Windows 包管理器。" },
+      { name: "317:来源分不清(没有来源标记的老形态)⇒ 照旧提示", user: "scoop 是什么?", text: "scoop 是命令行包管理器。" },
       // 复核红队一轮 BP-4:「是什么样的 / 是什么作用」仍是名词问
       { name: "258 复核 BP-4a:是什么样的技术", user: "RVC 是什么样的技术?", text: "RVC 是检索式声音转换。" },
       { name: "258 复核 BP-4b:是什么作用", user: "worktree 是什么作用?", text: "worktree 让一个仓同时检出多个分支。" },
@@ -4874,6 +4885,8 @@ const RULE_ND = {
         bash: "if grep -q winget docs/noun-diary.md; then echo ok; fi" },
     ],
     neg: [
+      // 批 317:发车脚本拉起的无头执行会话,开场提示词里逐字带着用户原话或条件;那不是人在对话里问的 ⇒ 不提示
+      { name: "317:同一句话是无头会话的开场提示词 ⇒ 不提示", user: "winget 是什么?", userAs: "sdk", text: "winget 是 Windows 包管理器。" },
       // 批 258 ND 误报:问原因 / 状况不是问名词
       { name: "258 ND:到底是啥原因 ⇒ 不是名词问", user: "这闸老拦,到底是啥原因?", text: "原因是判据把关键词当成了提问。" },
       { name: "258 ND:是什么情况 ⇒ 不是名词问", user: "部署失败了,是什么情况?", text: "是 pnpm 的依赖校验没关。" },
