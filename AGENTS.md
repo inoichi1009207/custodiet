@@ -55,7 +55,7 @@
 ## 四、工具
 
 - 闸规矩:`docs/gate/AGENTS.md`。
-- 欠账表:`docs/gate-debts.md`;名词日记:`docs/noun-diary.md`;决策记录:`docs/adr/`。
+- 欠账表:缺省 `docs/gate-debts.md`,可由 `gate-install.json` 的 `debtTable` 改到别处;名词日记:`docs/noun-diary.md`;决策记录:`docs/adr/`。
 - 闸认的说法:`docs/gate-phrasebook.md`(安装器生成)。
 - (在这里写你的项目自己的命令和文档位置。)
 
