@@ -171,7 +171,7 @@ export function isBlockedStop(entries, i, ids = null) {
  *  夹具写了等于没写(红队批 236 实测,与本仓十一次「夹具支持面不足伪装成规则缺陷」同族)。 */
 export const BATCH_GOAL_INPUT_KEYS = Object.freeze([
   "batch", "armedAt", "clearedArmedAt", "priorClosedArmedAt", "turnBatchStart", "cleared", "foreign", "clearRefusedAt",
-  "conditions", "closedConditions", "closedVerdicts", "priorClosedBatch", "priorClosedConditions", "baseCommit", "decisions", "batchLog",
+  "conditions", "closedConditions", "closedVerdicts", "closedAt", "priorClosedBatch", "priorClosedConditions", "baseCommit", "decisions", "batchLog",
 ]);
 
 export function buildCtx(entries, extra = {}) {
@@ -299,7 +299,27 @@ export function buildCtx(entries, extra = {}) {
   if (typeof extra.lastAssistantMessage === "string") {
     text += extra.lastAssistantMessage + "\n";
     turnLog.push({ k: "say", v: extra.lastAssistantMessage });
-    textSegs.push({ at: null, v: extra.lastAssistantMessage });
+    // 批 321 r2(跨模型 C1):实时钩子传进来的是「本轮全部 assistant 正文 ∪ 官方最后一条」合并成的一串(hook 末尾组装处),
+    //   原样当一段无时间戳的正文 ⇒ 本批武装之前写的正文被重新算进来,K0 按批切在生产路径上等于没生效。
+    //   ⇒ 分段里只留**转录条目里还没有的那部分**:按顺序从这串里逐段挖掉条目正文,剩下的(官方最后一条、转录还没落盘的)才入段。
+    //   剩下的就是本轮最后说的话,不带时间戳(恒计入)。只传官方最后一条(没有转录条目)时,整串入段,同改前。
+    //   不变量:同一轮,实时喂法与只喂转录条目的喂法,分段里的条目正文一致。`text` 本身不动(别的规则照读整串)。
+    let rest = extra.lastAssistantMessage, pos = 0;
+    for (const s of textSegs) {
+      if (!s.v) continue;
+      const i = rest.indexOf(s.v, pos);
+      if (i < 0) continue;
+      rest = rest.slice(0, i) + rest.slice(i + s.v.length);
+      pos = i;
+    }
+    if (rest.trim()) textSegs.push({ at: null, v: rest.trim() });
+  }
+  /** 批 321 r2(红队 BP-1 / 跨模型 C3):本轮起点 = 本轮条目里最早的时间戳(ms;一条都没有 ⇒ null)。
+   *  K0 拿它判「台账结清行是不是本轮写的」——早于本轮的结清行,裁决不算。 */
+  let turnStartAt = null;
+  for (const e of entries) {
+    const t = Date.parse(String((e && e.timestamp) || ""));
+    if (Number.isFinite(t) && (turnStartAt === null || t < turnStartAt)) turnStartAt = t;
   }
   // ⚠️ 截**尾部保留**,不是从头截。原实现 `slice(0, CAP)` 把最新的话切掉了:
   //   codex 060 §1.1 给出可复现输入——20 万个 x + 尾部一句推迟句,旧命中 Q、新漏报。
@@ -632,6 +652,8 @@ export function buildCtx(entries, extra = {}) {
         ? [...new Set(g.closedVerdicts.filter((v) => v && typeof v === "object" && Number.isInteger(v.n) && v.n >= 1
           && (v.verdict === "达成" || v.verdict === "未达成" || v.verdict === "不适用")).map((v) => v.n))].sort((a, b) => a - b)
         : [],
+      /** 批 321 r2:刚关掉那批的台账结清行写下的时刻(hook 与 closedConditions 同一处补)。K0 只在它不早于本轮起点时才认台账裁决。 */
+      closedAt: typeof g.closedAt === "string" ? g.closedAt : null,
       /** 批 253:**本批武装之前刚关掉的那一批**(台账末尾是「结清 X → 武装本批」时由 hook 补)。
        *  K 在「同一轮关旧批、开新批」时拿它核对旧批是否逐条对照;与 closedCount 分开(那个是盘上已结清时的本批)。 */
       priorClosedBatch: typeof g.priorClosedBatch === "string" ? g.priorClosedBatch : null,
@@ -659,6 +681,8 @@ export function buildCtx(entries, extra = {}) {
     window, batchGoal, turnLog,
     /** 批 321(D11):`text` 的带时间戳分段(见 textSegs 头注);K0 关账覆盖检查按本批武装时刻切正文用。 */
     textSegs: Object.freeze(textSegs.map((s) => Object.freeze(s))),
+    /** 批 321 r2:本轮最早的条目时间戳(ms;取不到 ⇒ null)。K0 判台账结清行是否本轮写的。 */
+    turnStartAt,
     /** 批 285 D143⑫:窗口前同一用户轮里用户亲口的话(只给 W 的用户免审;未注入 priorScanEntries / 近端已碰到边界 ⇒ "")。 */
     userTextFar,
     /** 批 265:本仓是否立过批(实时 hook 注入:台账或状态文件在场)。false ⇒ K0 不判(批是可选做法);
@@ -1033,7 +1057,7 @@ export function selfTest() {
     const full = { batch: "285", armedAt: "2026-10-28T00:00:00Z", clearedArmedAt: "2026-10-27T00:00:00Z",
       priorClosedArmedAt: "2026-10-26T00:00:00Z", turnBatchStart: "2026-10-25T00:00:00Z", cleared: true, foreign: true,
       clearRefusedAt: "2026-10-28T01:00:00Z", conditions: ["甲"], closedConditions: ["乙"], closedVerdicts: [{ n: 1, verdict: "达成" }],
-      priorClosedBatch: "284", priorClosedConditions: ["丙"], baseCommit: "3eaadf4", decisions: [{ id: "285-D1" }], batchLog: ["m"] };
+      closedAt: "2026-10-28T02:00:00Z", priorClosedBatch: "284", priorClosedConditions: ["丙"], baseCommit: "3eaadf4", decisions: [{ id: "285-D1" }], batchLog: ["m"] };
     chk("285 D128①:夹具全集恰覆盖登记键", Object.keys(full).sort().join(","), [...BATCH_GOAL_INPUT_KEYS].sort().join(","));
     const outOf = (g) => JSON.stringify(buildCtx(base, { batchGoal: g }).batchGoal);
     const unread = BATCH_GOAL_INPUT_KEYS.filter((k) => { const { [k]: _drop, ...rest } = full; return outOf(rest) === outOf(full); });
@@ -1049,6 +1073,15 @@ export function selfTest() {
         { type: "assistant", message: { content: [{ type: "text", text: "乙" }] } }], { lastAssistantMessage: "丙" });
       chk("321 D11 textSegs:时间戳 / 无时间戳 / 官方末条", JSON.stringify(tc.textSegs), JSON.stringify([{ at: Date.parse("2026-12-29T01:00:00Z"), v: "甲" }, { at: null, v: "乙" }, { at: null, v: "丙" }]));
       chk("321 D11 textSegs:text 照旧拼整段", tc.text, "甲\n乙\n丙\n");
+      // r2(跨模型 C1):实时喂法传「本轮正文 ∪ 官方最后一条」的合并串 ⇒ 分段里只多出转录里还没有的那部分
+      const ents = [{ type: "assistant", timestamp: "2026-12-29T01:00:00Z", message: { content: [{ type: "text", text: "上批复盘,条件1:达成" }] } },
+        { type: "assistant", timestamp: "2026-12-29T01:05:00Z", message: { content: [{ type: "text", text: "关账。" }] } }];
+      const segsOf = (x) => JSON.stringify(buildCtx(ents, x).textSegs);
+      chk("321 r2 textSegs:合并串已全在转录里 ⇒ 与只喂条目一致", segsOf({ lastAssistantMessage: "上批复盘,条件1:达成\n关账。" }), segsOf({}));
+      chk("321 r2 textSegs:官方最后一条转录里还没有 ⇒ 只多出那一段",
+        JSON.stringify(buildCtx(ents, { lastAssistantMessage: "上批复盘,条件1:达成\n关账。\n条件1:达成" }).textSegs.slice(2)), JSON.stringify([{ at: null, v: "条件1:达成" }]));
+      chk("321 r2 turnStartAt:最早的条目时间戳;没有 ⇒ null", JSON.stringify([buildCtx(ents).turnStartAt, buildCtx([{ type: "assistant", message: { content: [] } }]).turnStartAt]),
+        JSON.stringify([Date.parse("2026-12-29T01:00:00Z"), null]));
     }
     // 批 305:安装方名单通道——没接 / 形状不对 ⇒ 两个空名单;只收非空字符串;不透传别的键
     const names = (x) => JSON.stringify(buildCtx(base, x === undefined ? {} : { installNames: x }).installNames);
