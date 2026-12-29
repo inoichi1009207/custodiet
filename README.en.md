@@ -309,7 +309,7 @@ Or in two steps: `/plugin marketplace add inoichi1009207/custodiet`, then `/plug
 | Escape hatches | Each blocking rule in the Stop gate can be switched off on its own (P's `review-missing` refusal at close is not among them; the way out is to record a P false positive) | `STOP_CLOSURE_BLOCK_<id>=0` |
 | Red-team agent | After changing gate-engine files, finds "how to get past this rule", each bypass with a minimal fixture | Call the sub-agent `_gate-bypass-hunter` in a session |
 
-Batch condition order: arm → work → write "Condition N: met / not met / n/a" for each → **commit** → finally `node --no-warnings scripts/batch-goal.mjs --clear`. Clearing before committing is blocked by K0.
+Batch condition order: arm → work → write "Condition N: met / not met / n/a" for each → **commit** → finally `node --no-warnings scripts/batch-goal.mjs --clear`. Clearing before committing is blocked by K0. The per-condition verdicts can also go on the clear command (`--clear --verdict "1=达成" --verdict "2=不适用:reason"`); when closing, K0 counts verdicts written in the conversation after this batch was armed plus those recorded by the clear command, and verdicts from the previous batch no longer count (since 0.17.6).
 
 #### lanes
 
