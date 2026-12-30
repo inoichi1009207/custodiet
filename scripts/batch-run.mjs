@@ -67,7 +67,9 @@ import { fileURLToPath } from "node:url";
 import { findBash, normCheckout, parseArm } from "./batch-goal.mjs";
 import { JOB_ROOT as CODEX_JOB_ROOT, isPlaceholder } from "./codex-run.mjs";
 import { readInstallConfig, installNames, INSTALL_CONFIG_FILE } from "./lib/install-config.mjs";
-import { recordRows, snapshotCheckout, rowLine } from "./batch-rows.mjs";
+// 0.18.0:一批一行是辅助件,动态载入——它或它的依赖缺了、坏了,发车脚本照样起得来,只在记行那一步出一行提示
+let BR = null, BR_ERR = null;
+try { BR = await import("./batch-rows.mjs"); } catch (e) { BR_ERR = String((e && e.message) || e).slice(0, 200); }
 // 批 317:执行提示、回修提示、方向复核输入的第一行——收尾闸 ND 靠它(加上无头来源标记)认出「这是发车脚本拼的,不是人在问」;定义在闸那边
 import { BATCH_RUN_PROMPT_HEAD } from "./lib/gate-ctx.mjs";
 import { createWatch, SAME_ERROR_LIMIT } from "./batch-watch.mjs";
@@ -1021,6 +1023,8 @@ function appendRun(C) {
 /** 0.18.0:记「一批一行」(scripts/batch-rows.mjs;顺手补齐台账里已结清还没有行的批)。只出声,任何失败都不改退出码与结果行。 */
 function recordRow(C) {
   if (!C.root || !C.o || !C.o.batch) return;
+  if (!BR) { say(`一批一行没记成:scripts/batch-rows.mjs 载入不了(${BR_ERR}),不影响本批`); return; }
+  const { recordRows, snapshotCheckout, rowLine } = BR;
   try {
     const snaps = [];
     const snap = C.wtSnap || (C.wt && fs.existsSync(C.wt) ? snapshotCheckout(C.wt) : null);
@@ -1085,7 +1089,7 @@ async function drive(C) {
     if (acc.pass) {
       const cl = await closeOut(C, acc);
       if (cl.closed) {
-        try { if (C.merged) C.wtSnap = snapshotCheckout(C.wt); } catch { C.wtSnap = null; }   // 0.18.0:清理会删工作树,先把它的运行时台账读下来给「一批一行」
+        try { if (C.merged && BR) C.wtSnap = BR.snapshotCheckout(C.wt); } catch { C.wtSnap = null; }   // 0.18.0:清理会删工作树,先把它的运行时台账读下来给「一批一行」
         await cleanup(C);
         R.stage = "done"; R.reasonCode = "closed"; R.reason = "验收全过,已关账";
         return finish(C, "closed", 0);

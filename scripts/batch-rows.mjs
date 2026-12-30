@@ -12,8 +12,8 @@
 //   ② 归属拿不准就不算。一条记录要算进本批,得有时间之外的联系:会话号是武装本批的会话(arm 行的 armedBy),
 //      或者记录出自发车脚本给本批建的工作树。只对得上时间窗口的(codex 作业记录没有会话号;别的会话在同一检出里留下的报警)
 //      不算进本批的数,另记在各节的 `uncertain` 里,解释输出(--explain)会说有几条。
-//      关账那一轮:结清落盘以后、那一轮收尾时闸才记报警。结清之后同一会话的第一次收尾若早于心跳里下一个「全过」、
-//      早于同一会话武装下一批,就算本批的。同一轮里既结清上一批又武装下一批的,那一轮的收尾两批都不算(记成「两批共用的一轮」)。
+//      关账那一轮:结清落盘以后、那一轮收尾时闸才记报警。结清之后到下一个轮次边界(心跳「全过」或本会话没被拦的收尾,至多 30 分钟)
+//      之间本会话的收尾算本批。同一轮里既结清一批又武装另一批的,那一段的收尾两批都不算(记成「两批共用的一轮」)。详见 intervalsOf。
 //   ③ 关账当时就算,不回头翻转录补。要读转录才有的数(方向复核),只在这一批**第一次**生成行时读;之后的版本原样沿用第一次的结果。
 //      读不懂转录就安静地填空。主尺不读转录:关账时已经算好存在结清行里。
 //
@@ -119,13 +119,15 @@ export function parseLedger(src, tsOf) {
 const spanHits = (L, a, c) => L.badSpans.filter(([lo, hi]) => lo <= c && hi >= a).length;
 
 /** 一本台账能不能为窗口 [a, c] 作证。home = 本批所在检出的那一本(要求覆盖整个窗口);其余检出的只是补充(不在就跳过)。 */
-function ledgerGate(L, a, c, label, home) {
-  if (!L) return home ? E("ledger-absent", `${label}不在`) : null;
+/** fresh = 本批所在检出是发车脚本为本批新建的工作树(台账不可能早于武装),gateRan = 那棵树里有本批窗口内收尾闸跑过的证据(心跳或报警):
+ *  这时台账不在 = 窗口里确实没记过,按空台账算;没有闸跑过的证据就仍是「没观测到」。 */
+function ledgerGate(L, a, c, label, home, { fresh = false, gateRan = false } = {}) {
+  const absentOk = home && fresh && gateRan;
+  if (!L || !L.exists) { if (L && L.error) return E("ledger-unreadable", `${label}读不了(${L.error})`); return home && !absentOk ? E("ledger-absent", `${label}不在${fresh ? ",这棵工作树里也没有收尾闸跑过的痕迹" : ""}`) : null; }
   if (L.error) return E("ledger-unreadable", `${label}读不了(${L.error})`);
-  if (!L.exists) return home ? E("ledger-absent", `${label}不在`) : null;
   const n = spanHits(L, a, c);
   if (n) return E("bad-lines", `${label}在本批窗口内夹着 ${n} 行读不懂的记录,数会少`);
-  if (home && (L.firstT === null || L.firstT > a)) return E("ledger-later", `${label}最早一条记录(${iso(L.firstT) || "没有"})晚于本批武装(${iso(a)}),之前的没观测到`);
+  if (home && !fresh && (L.firstT === null || L.firstT > a)) return E("ledger-later", `${label}最早一条记录(${iso(L.firstT) || "没有"})晚于本批武装(${iso(a)}),之前的没观测到`);
   return null;
 }
 
@@ -205,101 +207,126 @@ function firingsOf(L, label) {
 }
 const cleansOf = (src) => (typeof src.text === "string" ? src.text.split("\n").map((l) => /^(\S+) CLEAN\b/.exec(l)).filter(Boolean).map((m) => ms(m[1])).filter(Number.isFinite).sort((a, b) => a - b) : []);
 
-/** 本批的归属区间:[lo, hi] 算本批;ambig 里的区间两批共用、谁都不算。只有一个武装会话的交互批才看关账那一轮与开批那一轮。 */
+/** 关账那一轮最长算多久:结清之后这么久还没有「全过」,后面的收尾就认不出是不是同一轮(钩子出错、超时、被中断时既不记报警也不写心跳)。 */
+const CLOSING_MAX_MS = 30 * 60_000;
+/** 本检出在 [x, y] 里有没有别的会话收尾过(心跳的「全过」行没有会话号;别的会话在场时它们当不了本批的轮次边界)。 */
+const othersActive = (W, inst, x, y) => W.firings.some((f) => f.src === inst.co.label && f.sid && !inst.sessions.has(f.sid) && f.t >= x && f.t <= y);
+/** 本批的归属区间:[lo, hi] 算本批;ambig 里的区间两批共用或认不出轮次,谁都不算(只计进 uncertain)。
+ *  轮次边界:心跳里的「全过」行,和本会话**没被拦**的收尾(被拦的收尾让同一轮接着跑,下一次收尾重判整轮,不是边界)。
+ *  「全过」行没有会话号:用它的那一段里本检出有别的会话在收尾,就不用它。没被拦的收尾若出了新提示,同一轮其实也会续下去——
+ *  这时会把它当成边界,是已知限制(见 docs/batch-rows.md)。
+ *  发车脚本的批:执行会话只跑这一批、关账在会话外面做,窗口就是武装到结清(或停下)。 */
 function intervalsOf(inst, W) {
   const { a, c } = inst.win;
   const iv = { lo: a, hi: c, ambig: [], closing: null, notes: [] };
-  const S = [...inst.sessions];
-  if (inst.batchRun || S.length !== 1) return iv;
-  const sid = S[0];
+  if (inst.batchRun) return iv;
+  const H6 = 6 * 3600_000;
   const cl = W.cleans.get(inst.co.key) || { list: [], first: null };
-  const hbCovers = (t) => cl.first !== null && cl.first <= t;
-  const cleanIn = (x, y) => cl.list.some((t) => t > x && t < y);
-  const stopF = W.firings.filter((f) => f.sid === sid && f.channel === "Stop");
-  const nextArm = W.arms.filter((r) => r.sid === sid && r.t > c).reduce((m, r) => Math.min(m, r.t), Infinity);
-  if (inst.clear) {
-    const t1 = stopF.find((f) => f.t > c);
-    if (t1) {
-      const blocked = cleanIn(c, t1.t);
-      if (!blocked && t1.t < nextArm && hbCovers(c)) { iv.hi = t1.t + SLACK_MS; iv.closing = t1.t; }
-      else if (!blocked && (t1.t >= nextArm || !hbCovers(c))) iv.ambig.push([c, t1.t + SLACK_MS]);
-    }
+  const own = W.firings.filter((f) => f.channel === "Stop" && f.sid && inst.sessions.has(f.sid) && !f.blocked.size && !f.demoted.size).map((f) => f.t);
+  const cleanOk = (x, y) => cl.first !== null && cl.first <= x && !othersActive(W, inst, x - CLOSING_MAX_MS, y);
+  const after = (t) => { let r = Infinity; for (const x of own) if (x > t && x < r) r = x; for (const x of cl.list) if (x > t && x < r && cleanOk(t, x)) r = x; return r; };
+  const before = (t) => { let r = -Infinity; for (const x of own) if (x < t && x > r) r = x; for (const x of cl.list) if (x < t && x > r && cleanOk(x, t)) r = x; return r; };
+  // 开批那一轮:从武装之前最后一个边界算起(找不到就往前看 6 小时),那一段里有别的批结清(不论哪个会话、哪个检出)
+  //   ⇒ 武装之后到下一个边界为止的收尾两批共用
+  const L0 = before(a);
+  const from = Number.isFinite(L0) ? L0 : a - H6;
+  if (W.instances.some((p) => p !== inst && p.clear && Number.isFinite(p.win.c) && p.win.c > from && p.win.c <= a)) {
+    const e = Math.min(after(a), c);
+    iv.ambig.push([a, e]); iv.lo = e + 1; iv.notes.push("开批那一轮也结清了别的批");
   }
-  // 开批那一轮:上一批由同一会话结清,结清到本批武装之间没有任何收尾边界 ⇒ 武装之后的第一次收尾两批共用
-  const prev = W.instances.filter((p) => p !== inst && p.clear && p.sessions.has(sid) && Number.isFinite(p.win.c) && p.win.c <= a).sort((x, y) => y.win.c - x.win.c)[0];
-  if (prev) {
-    const cp = prev.win.c;
-    // 心跳不覆盖那一段时,认不出「全过」的边界 ⇒ 当作没有边界(两批共用,谁都不算)
-    const boundary = stopF.some((f) => f.t > cp && f.t < a) || (hbCovers(cp) && cleanIn(cp, a));
-    if (!boundary) {
-      const f1 = stopF.find((f) => f.t >= a && f.t <= iv.hi);
-      if (f1 && !cleanIn(a, f1.t)) { iv.ambig.push([a, f1.t + SLACK_MS]); iv.notes.push("开批那一轮也结清了上一批"); }
-    }
+  // 关账那一轮:只一个武装会话时,结清之后到下一个边界(至多 30 分钟)之间本会话的收尾算本批;这一段里有人武装了别的批 ⇒ 两批共用;
+  //   30 分钟里没有边界(钩子出错、超时、被中断时既不记报警也不写心跳)⇒ 之后到下一个边界之间的收尾认不出是哪一轮,不算
+  if (inst.clear) {
+    if (inst.sessions.size !== 1) { iv.ambig.push([c, c + CLOSING_MAX_MS]); return iv; }
+    const E1 = after(c), end = Math.min(E1, c + CLOSING_MAX_MS);
+    const nextArm = W.arms.filter((r) => r.t > c).reduce((m, r) => Math.min(m, r.t), Infinity);
+    if (nextArm <= end) iv.ambig.push([c, end]);
+    else { iv.hi = end; iv.closing = [c, end]; if (E1 > end) iv.ambig.push([end + 1, Math.min(E1, nextArm, c + H6)]); }
   }
   return iv;
 }
-/** 一条记录(会话 sid、时刻 t)对本批:in / ambiguous / other-session / out。 */
-function classify(inst, sid, t) {
+/** 一条记录(会话 sid、时刻 t)对本批:in / ambiguous / other-session / out。同一会话同时开着的另一批的区间也罩着这一刻 ⇒ ambiguous。 */
+function classify(inst, sid, t, W) {
   if (!Number.isFinite(t)) return "out";
   const { a } = inst.win, iv = inst.iv;
   if (!sid || !inst.sessions.has(sid)) return t >= a && t <= iv.hi ? "other-session" : "out";
   for (const [x, y] of iv.ambig) if (t >= x && t <= y) return "ambiguous";
-  return t >= iv.lo && t <= iv.hi ? "in" : "out";
+  if (!(t >= iv.lo && t <= iv.hi)) return "out";
+  if (W && W.instances.some((p) => p !== inst && p.iv && p.sessions.has(sid) && t >= p.iv.lo && t <= p.iv.hi)) return "ambiguous";
+  return "in";
 }
 
 // ── 各节 ─────────────────────────────────────────────────────────────────────────────
+/** 发车脚本给本批新建的工作树:台账不会早于武装;那棵树里窗口内有心跳或报警 ⇒ 收尾闸跑过,台账不在就是确实没记过。 */
+function homeFresh(inst, W) {
+  if (!inst.batchRun || inst.co.home) return {};
+  const { a, c } = inst.win;
+  const hb = W.cleans.get(inst.co.key);
+  const al = W.alertL.get(inst.co.key);
+  const ran = !!(hb && hb.list.some((t) => t >= a && t <= c)) || !!(al && al.rows.some((r) => r.t >= a && r.t <= c));
+  return { fresh: true, gateRan: ran };
+}
 const GONE = (what) => E("ledger-absent", `本批所在的工作树已删、也没有清理前的快照,它的${what}读不到`);
 function gateAlerts(inst, W, empty) {
   if (!inst.sessions.size) { empty["gate.alerts"] = E("no-sessions", EMPTY_CODES["no-sessions"]); return null; }
   if (!W.cos.has(inst.co.key)) { empty["gate.alerts"] = GONE("报警台账"); return null; }
   const { a } = inst.win, hi = inst.iv.hi;
+  const fresh = homeFresh(inst, W);
   for (const co of W.cos.values()) {
     const L = W.alertL.get(co.key);
-    const g = ledgerGate(L, a, hi, `${co.label} 的报警台账 .gate-alerts.jsonl`, co.key === inst.co.key);
+    const g = ledgerGate(L, a, hi, `${co.label} 的报警台账 .gate-alerts.jsonl`, co.key === inst.co.key, fresh);
     if (g) { empty["gate.alerts"] = g; return null; }
   }
-  const out = { firings: 0, blockedFirings: 0, byRule: {}, logged: {}, subagentFirings: 0, closingTurn: 0, sources: [], uncertain: { otherSession: 0, sharedTurn: 0 } };
+  const out = { firings: 0, blockedFirings: 0, observedFirings: 0, byRule: {}, logged: {}, subagentFirings: null, closingTurn: 0, sources: [], uncertain: { otherSession: 0, sharedTurn: 0 } };
   const src = new Set();
   for (const f of W.firings) {
-    const k = classify(inst, f.sid, f.t);
+    const k = classify(inst, f.sid, f.t, W);
     if (k === "other-session") { out.uncertain.otherSession++; continue; }
     if (k === "ambiguous") { out.uncertain.sharedTurn++; continue; }
     if (k !== "in") continue;
     src.add(f.src);
-    if (f.channel !== "Stop") { out.subagentFirings++; continue; }
+    if (f.channel !== "Stop") continue;
     const shown = [...f.ids].filter((x) => !f.logged.has(x) || f.blocked.has(x));
     for (const x of f.logged) out.logged[x] = (out.logged[x] || 0) + 1;
     if (!shown.length && !f.blocked.size) continue;
     out.firings++;
     if (f.blocked.size) out.blockedFirings++;
-    if (inst.iv.closing !== null && f.t === inst.iv.closing) out.closingTurn = 1;
-    for (const x of shown) { const r = out.byRule[x] || (out.byRule[x] = { hits: 0, blocked: 0 }); r.hits++; if (f.blocked.has(x)) r.blocked++; }
+    // 观察档(blocked 为空、本该拦的记在 observed)与泄压降级(demoted):不是「不会拦」,单独计
+    if (f.observed.size || f.demoted.size) out.observedFirings++;
+    if (inst.iv.closing && f.t > inst.iv.closing[0] && f.t <= inst.iv.closing[1]) out.closingTurn++;
+    for (const x of shown) { const r = out.byRule[x] || (out.byRule[x] = { hits: 0, blocked: 0, observed: 0 }); r.hits++; if (f.blocked.has(x)) r.blocked++; if (f.observed.has(x) || f.demoted.has(x)) r.observed++; }
   }
   out.sources = [...src].sort();
-  // 子代理的收尾记在子代理所在检出的台账里(常是后来删掉的工作树)。交互批读不全,不给数;发车脚本的批读的是本批工作树(或清理前的快照),给数
-  if (!inst.batchRun) { out.subagentFirings = null; empty["gate.alerts.subagentFirings"] = E("ledger-absent", "子代理的收尾记在它所在检出的台账里,用过又删掉的工作树读不到;交互批不给这个数"); }
+  // 子代理的收尾(SubagentStop)只在观察档才落账,而且记在子代理所在检出的台账里(常是用完就删的工作树),读不全 ⇒ 不给数
+  empty["gate.alerts.subagentFirings"] = E("ledger-absent", "子代理的收尾只在观察档才落账,且记在子代理所在检出的台账里,用完就删的工作树读不到;不给这个数");
   return out;
 }
 function gateFp(inst, W, empty) {
   if (!inst.sessions.size) { empty["gate.fp"] = E("no-sessions", EMPTY_CODES["no-sessions"]); return null; }
   if (!W.cos.has(inst.co.key)) { empty["gate.fp"] = GONE("误报账"); return null; }
   const { a } = inst.win, hi = inst.iv.hi;
-  const rows = [];
+  const rows = [], src = new Set();
+  const fresh = homeFresh(inst, W);
   for (const co of W.cos.values()) {
     const L = W.fpL.get(co.key);
-    const g = ledgerGate(L, a, hi, `${co.label} 的误报账 .gate-fp-ledger.jsonl`, co.key === inst.co.key);
+    const g = ledgerGate(L, a, hi, `${co.label} 的误报账 .gate-fp-ledger.jsonl`, co.key === inst.co.key, fresh);
     if (g) { empty["gate.fp"] = g; return null; }
-    if (L) rows.push(...L.rows.map((r) => r.o));
+    if (L) rows.push(...L.rows.map((r) => ({ ...r.o, _co: co })));
   }
   const byH = new Map();
   for (const f of W.firings) for (const h of f.hs) byH.set(h, f);
-  const out = { claims: 0, byRule: {}, byWho: {}, audit: {}, retracted: 0, uncertain: { otherSession: 0, sharedTurn: 0, noAlert: 0 } };
+  const out = { claims: 0, byRule: {}, byWho: {}, audit: {}, retracted: 0, sources: [], uncertain: { otherSession: 0, sharedTurn: 0, noAlert: 0 } };
+  let auditBlind = 0;
   for (const r of rows) {
     if (r.kind !== "claimed_fp") continue;
     const al = r.alert && typeof r.alert === "object" ? r.alert : null;
     const f = al && typeof al.h === "string" ? byH.get(al.h) : null;
-    const k = f ? classify(inst, f.sid, f.t) : al ? classify(inst, al.sid, ms(al.ts)) : null;
+    let k = f ? classify(inst, f.sid, f.t, W) : al ? classify(inst, al.sid, ms(al.ts), W) : null;
     if (k === null) { const t = ms(r.ts); if (Number.isFinite(t) && t >= a && t <= hi) out.uncertain.noAlert++; continue; }
+    // 申诉自己不带会话号,它指向的报警是「申诉前 3 小时内最后一条含该规则的报警」,不分会话(fp-audit)。
+    //   那段时间里别的会话也报过同一条规则 ⇒ 指针可能指错了会话,不算
+    const ct = ms(r.ts);
+    if (k === "in" && Number.isFinite(ct) && W.firings.some((g) => g.sid && !inst.sessions.has(g.sid) && g.ids.has(r.id) && g.t >= ct - 3 * 3600_000 && g.t <= ct)) k = "other-session";
     if (k === "other-session") { out.uncertain.otherSession++; continue; }
     if (k === "ambiguous") { out.uncertain.sharedTurn++; continue; }
     if (k !== "in") continue;
@@ -309,9 +336,14 @@ function gateFp(inst, W, empty) {
     const audits = rows.filter((x) => x.kind === "fp_audit" && x.ref && x.ref === r.h);
     const decisive = audits.filter((x) => /^(?:拦对了|拦错了|已人工撤回)$/.test(x.verdict)).pop();
     const v = decisive ? decisive.verdict : audits.length ? String(audits[audits.length - 1].verdict || "?") : "未审";
+    src.add(r._co.label);
+    // 盲审结论写回申诉所在检出的误报账;那棵树已删、只剩清理前的快照时,之后写的结论看不到 ⇒ 不写成「未审」
+    if (!decisive && r._co.files) auditBlind++;
     out.audit[v] = (out.audit[v] || 0) + 1;
     if (rows.some((x) => x.kind === "retraction" && x.ref && x.ref === r.h)) out.retracted++;
   }
+  out.sources = [...src].sort();
+  if (auditBlind) { out.audit = null; empty["gate.fp.audit"] = E("ledger-absent", `${auditBlind} 笔申诉记在清理前的工作树快照里,盲审结论写在后来删掉的工作树里,看不到`); }
   return out;
 }
 function reviewArrivals(inst, W, empty) {
@@ -323,7 +355,7 @@ function reviewArrivals(inst, W, empty) {
   const fps = { bypass: new Set(), falseblock: new Set(), crossSub: new Set() };
   for (const { o, t } of W.reviewL.rows) {
     if (o.kind !== "review" || !CELLS.includes(o.cell)) continue;
-    const k = classify(inst, o.origin && o.origin.sid, t);
+    const k = classify(inst, o.origin && o.origin.sid, t, W);
     if (k === "other-session") { out.uncertain.otherSession++; continue; }
     if (k === "ambiguous") { out.uncertain.sharedTurn++; continue; }
     if (k !== "in") continue;
@@ -374,6 +406,7 @@ function judgeFromTranscripts(inst, W, empty) {
   if (!dirs) { empty.judge = E("transcript-absent", "转录根目录(~/.claude/projects)读不了"); return null; }
   const { a, c } = inst.win;
   const out = { dispatched: 0, entries: [], source: "转录(第一次生成行时读)" };
+  let unread = 0;
   for (const sid of inst.sessions) {
     const have = dirs.filter((d) => fs.existsSync(path.join(d, `${sid}.jsonl`)));
     if (!have.length) { empty.judge = E("transcript-absent", `会话 ${sid.slice(0, 8)} 的转录不在(官方缺省 30 天清理)`); return null; }
@@ -384,7 +417,8 @@ function judgeFromTranscripts(inst, W, empty) {
       for (const n of names) {
         try {
           const meta = JSON.parse(fs.readFileSync(path.join(sub, n), "utf8"));
-          if (!meta || meta.agentType !== "_direction-judge") continue;
+          if (!meta || typeof meta.agentType !== "string") { unread++; continue; }
+          if (meta.agentType !== "_direction-judge") continue;
           const lines = fs.readFileSync(path.join(sub, n.replace(/\.meta\.json$/, ".jsonl")), "utf8").split("\n").filter(Boolean);
           // 回件正文:交回工具(SubagentHandback)的 message 优先,没有就取最后一条助手正文(两种都是内部格式,读不到就空)
           let first = null, text = "", handback = "";
@@ -397,10 +431,11 @@ function judgeFromTranscripts(inst, W, empty) {
           const p = parseJudgeText(text);
           out.dispatched++;
           out.entries.push({ at: iso(first), finished: meta.finished === true, ...p });
-        } catch { /* 读不懂的这一份安静跳过:不算派过,也不猜 */ }
+        } catch { unread++; /* 读不懂的这一份:不猜它是不是方向复核,整格置空 */ }
       }
     }
   }
+  if (unread) { empty.judge = E("transcript-absent", `会话转录里有 ${unread} 份子代理记录读不懂(内部格式变了?),派了几次数不准`); return null; }
   out.entries.sort((x, y) => String(x.at).localeCompare(String(y.at)));
   return out;
 }
@@ -460,11 +495,11 @@ function launchSection(st, run, empty) {
 }
 function judgeFromState(st, empty) {
   const j = st.judge;
-  if (!j || typeof j !== "object") return { dispatched: 0, entries: [], source: "发车脚本运行状态" };
-  if (!Object.prototype.hasOwnProperty.call(j, "costUsd")) return { dispatched: 0, entries: [], source: "发车脚本运行状态", skipped: cut(j.why, 120) };
+  if (!j || typeof j !== "object") return { dispatched: 0, entries: [], source: "发车脚本运行状态", scope: "只数发车脚本自己拉的那一次;执行会话自己派的不在内" };
+  if (!Object.prototype.hasOwnProperty.call(j, "costUsd")) return { dispatched: 0, entries: [], source: "发车脚本运行状态", scope: "只数发车脚本自己拉的那一次;执行会话自己派的不在内", skipped: cut(j.why, 120) };
   const p = parseJudgeText(j.text);
   void empty;
-  return { dispatched: 1, entries: [{ at: null, finished: !!j.verdict, ...p, direction: j.verdict || p.direction, why: j.verdict ? undefined : cut(j.why, 120) }], source: "发车脚本运行状态" };
+  return { dispatched: 1, entries: [{ at: null, finished: !!j.verdict, ...p, direction: j.verdict || p.direction, why: j.verdict ? undefined : cut(j.why, 120) }], source: "发车脚本运行状态", scope: "只数发车脚本自己拉的那一次;执行会话自己派的不在内" };
 }
 
 // ── 一行 ─────────────────────────────────────────────────────────────────────────────
@@ -534,7 +569,8 @@ const setP = (o, p, v) => { const ks = p.split("."); const last = ks.pop(); let 
 /** 来源消失时沿用之前观测到的值的几节。 */
 const STICKY = ["gate.alerts", "gate.fp", "review.arrivals", "review.codex.attributed", "review.codex.windowOnly", "launch", "judge"];
 const BODY_KEYS = ["identity", "instruction", "conditions", "gate", "review", "launch", "judge", "relax", "empty"];
-const digestOf = (row) => sha(JSON.stringify(BODY_KEYS.map((k) => [k, row[k] ?? null]))).slice(0, 16);
+/** 摘要只取空值的原因码,不取原因原文(原文里嵌着会变的时刻,临时目录每清一次就会白出一版)。 */
+const digestOf = (row) => sha(JSON.stringify(BODY_KEYS.map((k) => [k, k === "empty" ? Object.fromEntries(Object.entries(row.empty || {}).map(([p, e]) => [p, e && e.code])) : row[k] ?? null]))).slice(0, 16);
 function mergeWithPrev(fresh, prev) {
   const carried = { ...(prev && prev.carried && typeof prev.carried === "object" ? prev.carried : {}) };
   for (const k of Object.keys(carried)) if (getP(fresh, k) !== null && getP(fresh, k) !== undefined) delete carried[k];
@@ -546,7 +582,9 @@ function mergeWithPrev(fresh, prev) {
   }
   for (const p of STICKY) {
     const now = getP(fresh, p), was = getP(prev, p);
-    if ((now === null || now === undefined) && was !== null && was !== undefined) {
+    // 读到的检出比上一版少(用过的工作树删了)⇒ 数只会变小、不是变准:沿用上一版
+    const shrank = now && was && Array.isArray(now.sources) && Array.isArray(was.sources) && was.sources.some((x) => !now.sources.includes(x));
+    if (((now === null || now === undefined) || shrank) && was !== null && was !== undefined) {
       setP(fresh, p, was);
       for (const k of Object.keys(fresh.empty)) if (k === p || k.startsWith(p + ".")) delete fresh.empty[k];
       for (const k of Object.keys(prev.empty || {})) if (k.startsWith(p + ".")) fresh.empty[k] = prev.empty[k];
@@ -782,8 +820,8 @@ async function selfTest() {
     t("齐全:完成条件(条件 2、检查 1、裁决分布、决定 1、强过检查 1)", [a1.conditions.n, a1.conditions.checks, a1.conditions.verdicts, a1.conditions.decisions, a1.conditions.forcedOverChecks], [2, 1, { "达成": 1, "未达成": 0, "不适用": 1 }, 1, 1]);
     t("齐全:闸报警——窗口内本会话 1 次收尾(两行并一次)、阻断 1 次、按规则分;只记账另记;交互批的子代理收尾不给数;别的会话与共用那一轮不算",
       [a1.gate.alerts.firings, a1.gate.alerts.blockedFirings, a1.gate.alerts.byRule, a1.gate.alerts.logged, a1.gate.alerts.subagentFirings, a1.gate.alerts.uncertain],
-      [1, 1, { K0: { hits: 1, blocked: 1 }, W: { hits: 1, blocked: 0 } }, { MF: 1 }, null, { otherSession: 1, sharedTurn: 1 }]);
-    t("齐全:A2 关账那一轮(结清之后、下一个全过之前)算 A2;开批那一轮与 A1 共用、不算", [a2.gate.alerts.firings, a2.gate.alerts.closingTurn, a2.gate.alerts.uncertain.sharedTurn, a2.gate.alerts.byRule], [1, 1, 1, { K0: { hits: 1, blocked: 1 } }]);
+      [1, 1, { K0: { hits: 1, blocked: 1, observed: 0 }, W: { hits: 1, blocked: 0, observed: 0 } }, { MF: 1 }, null, { otherSession: 1, sharedTurn: 1 }]);
+    t("齐全:A2 关账那一轮(结清之后、下一个全过之前)算 A2;开批那一轮与 A1 共用、不算", [a2.gate.alerts.firings, a2.gate.alerts.closingTurn, a2.gate.alerts.uncertain.sharedTurn, a2.gate.alerts.byRule], [1, 1, 1, { K0: { hits: 1, blocked: 1, observed: 0 } }]);
     t("齐全:申诉按它指向的报警归属——A2 的关账那一轮 1 笔、未审;共用那一轮的不算", [a2.gate.fp.claims, a2.gate.fp.audit, a2.gate.fp.uncertain.sharedTurn, a1.gate.fp.claims, a1.gate.fp.uncertain.sharedTurn], [1, { "未审": 1 }, 1, 0, 1]);
     t("齐全:审查到场(红队 2 次、2 个指纹;别的会话那条不算)与 P 结论", [a1.review.arrivals.bypass, a1.review.arrivals.falseblock, a1.review.arrivals.uncertain.otherSession, a1.review.p.status], [{ n: 2, fps: 2 }, { n: 0, fps: 0 }, 1, "ok"]);
     t("齐全:codex 作业(交互批)⇒ 不算进本批、空值原因 no-attribution,窗口内候选 1 个带结论", [a1.review.codex.attributed, a1.empty["review.codex.attributed"]?.code, a1.review.codex.windowOnly?.n, a1.review.codex.windowOnly?.jobs[0]?.verdict, a1.review.codex.windowOnly?.jobs[0]?.model], [null, "no-attribution", 1, "pass", "model-x"]);
@@ -829,6 +867,31 @@ ${T(6, 30)} CLEAN dur=1ms
     t("坏行在窗口内 ⇒ 报警一节空、原因 bad-lines;另一批不受影响", [byBatch(rc, "C1").gate.alerts, byBatch(rc, "C1").empty["gate.alerts"].code, byBatch(rc, "C2").gate.alerts?.firings], [null, "bad-lines", 1]);
     t("还开着(没结清、也不是发车脚本停下)的批不出行", [rc.rows.map((r) => r.identity.batch)], [["C1", "C2"]]);
 
+    // ③b 轮次边界只认「全过」:有命中的收尾会让同一轮接着跑;结清之后隔很久的收尾不算关账那一轮;申诉指针可能指错会话
+    const K = mkRepo("turns");
+    W2(K, ".claude/.batch-goal.jsonl", [arm("X", T(1), T(1)), clear("X", T(2), T(1)), arm("Y", T(2, 2), T(2, 2)), clear("Y", T(3), T(2, 2)), arm("Z", T(5), T(5)), clear("Z", T(6), T(5))]);
+    W2(K, ".claude/.gate-heartbeat.log", `${T(0, 5)} CLEAN dur=1ms
+${T(1, 30)} CLEAN dur=1ms
+${T(2, 30)} CLEAN dur=1ms
+${T(4)} CLEAN dur=1ms
+${T(5, 30)} CLEAN dur=1ms
+`);
+    W2(K, ".claude/.gate-alerts.jsonl", [{ ts: T(0, 30), ids: ["G"], blocked: [], sid: S1, at: 1 },
+      { ts: T(2, 1), ids: ["K"], blocked: ["K"], sid: S1, at: 2 }, { ts: T(2, 3), ids: ["K"], blocked: ["K"], sid: S1, at: 3 },   // X 结清 → 阻断 → 开 Y → 又阻断:同一轮
+      { ts: T(2, 40), ids: ["P"], blocked: [], sid: S1, at: 4 },
+      { ts: T(5, 40), ids: ["W"], blocked: [], sid: S2, at: 1 }, { ts: T(5, 45), ids: ["W"], blocked: ["W"], sid: S1, at: 5 },
+      { ts: T(13), ids: ["K0"], blocked: ["K0"], sid: S1, at: 9 }]);                                                       // Z 结清 7 小时后,中间没有「全过」
+    W2(K, ".claude/.gate-fp-ledger.jsonl", [{ ts: T(0, 1), kind: "fp_audit", ref: "zz", verdict: "判不出" }, { ts: T(5, 50), kind: "claimed_fp", id: "W", by: "assistant", alert: { h: "nohit", sid: S1, ts: T(5, 45) }, h: "c-w" }]);
+    const kp = J(home, ".claude", "projects", String(path.resolve(repoInfo(K).main)).replace(/[^A-Za-z0-9]/g, "-"));
+    W2(kp, `${S1}.jsonl`, [{ type: "user", timestamp: T(0, 59) }]);
+    W2(kp, `${S1}/subagents/agent-y1.meta.json`, "{坏的");
+    const rk = run(K);
+    const kx = byBatch(rk, "X"), ky = byBatch(rk, "Y"), kz = byBatch(rk, "Z");
+    t("阻断不是轮次边界:结清 X 之后被拦、同一轮开 Y 又被拦 ⇒ 两次都算两批共用,X、Y 都不算", [kx.gate.alerts.firings, kx.gate.alerts.uncertain.sharedTurn, ky.gate.alerts.firings, ky.gate.alerts.uncertain.sharedTurn], [0, 2, 1, 1]);
+    t("结清 7 小时后才有下一次收尾、中间没有「全过」⇒ 不算关账那一轮", [kz.gate.alerts.closingTurn, kz.gate.alerts.byRule.K0 ?? null], [0, null]);
+    t("申诉指向本会话的报警,但同一段时间别的会话也报过同一条规则 ⇒ 不算,记进 uncertain", [kz.gate.fp.claims, kz.gate.fp.uncertain.otherSession], [0, 1]);
+    t("转录里有读不懂的子代理记录 ⇒ 方向复核整格空(不写成派了 0 次)", [kx.judge, kx.empty.judge?.code], [null, "transcript-absent"]);
+
     // ④ 发车脚本发的批(工作树已删:镜像 + 快照 + 运行状态)
     const R = mkRepo("runner");
     const wt = J(R, ".claude", "worktrees", "batch-R1");
@@ -845,7 +908,8 @@ ${T(6, 30)} CLEAN dur=1ms
     fs.writeFileSync(J(jobsDir, "job2.json"), JSON.stringify({ id: "job2", state: "done", startedAt: T(1, 30), cwd: J(wt, "sub"), result: J(tmp, "nope.md"), model: null, modelUsed: "model-y" }));
     const snap = { root: wt, files: { journal: { text: jl([{ at: T(1), action: "arm", batch: "R1", armedAt: T(1), armedBy: EX, conditions: ["甲"], checks: [] }, { at: T(1, 50), action: "outcome", batch: "R1", n: 1 },
       { at: T(2), action: "clear", batch: "R1", armedAt: T(1), conditions: ["甲"], checks: [{ i: 0, cmd: "true" }], decisions: [], outcomes: [{ n: 1 }], withdrawn: [], verdicts: [{ n: 1, verdict: "达成" }], ruler: { ok: false, why: "量不出:临时仓" } }]), exists: true },
-      alerts: { text: jl([{ ts: T(0, 59), ids: ["X"], blocked: [], sid: EX, at: 1 }, { ts: T(1, 20), ids: ["I"], blocked: [], sid: EX, at: 7 }]), exists: true }, fp: { text: null, exists: false }, heartbeat: { text: null, exists: false } } };
+      alerts: { text: jl([{ ts: T(1, 20), ids: ["I"], blocked: [], sid: EX, at: 7, h: "hR" }]), exists: true },
+      fp: { text: jl([{ ts: T(1, 25), kind: "claimed_fp", id: "I", by: "assistant", alert: { h: "hR", sid: EX, ts: T(1, 20) }, h: "cR" }]), exists: true }, heartbeat: { text: null, exists: false } } };
     const rr = byBatch(run(R, { snapshots: [snap] }), "R1");
     t("发车脚本的批:发车一节取运行状态(拉起 2、回修 1、被拒 2/钩子 1、花费 0.05、执行会话累计 0.03、轮数逐次、模型、墙钟)",
       [rr.identity.batchRun, rr.launch.launches, rr.launch.repairs, rr.launch.denied, rr.launch.costUsd, rr.launch.sessionCostUsd, rr.launch.turns, rr.launch.modelsUsed, rr.launch.wallMs, rr.launch.triage.route],
@@ -853,6 +917,7 @@ ${T(6, 30)} CLEAN dur=1ms
     t("发车脚本的批:方向复核取运行状态;codex 作业按工作树归属(1 个,结论文件不在 ⇒ 结论空)", [rr.judge.dispatched, rr.judge.entries[0].fix, rr.review.codex.attributed?.n, rr.review.codex.attributed?.jobs[0]?.conclusion, rr.review.codex.attributed?.jobs[0]?.model], [1, 1, 1, null, "model-y"]);
     t("发车脚本的批:工作树快照里的报警按执行会话归属;主尺量不出 ⇒ 空、原因 unmeasured;成果数取快照里的台账", [rr.gate.alerts?.firings, rr.instruction.ruler, rr.empty["instruction.ruler"]?.code, rr.conditions.outcomes, rr.conditions.forcedOverChecks], [1, null, "unmeasured", 1, 0]);
 
+    t("发车脚本的批:新建工作树的台账不要求早于武装;申诉记在快照里 ⇒ 盲审结论空、原因 ledger-absent(不写成「未审」)", [rr.gate.fp?.claims, rr.gate.fp?.audit, rr.empty["gate.fp.audit"]?.code, rr.judge.scope ? true : false], [1, null, "ledger-absent", true]);
     // ⑤ 发车脚本停下的批(工作树还在,没有结清行)
     const wt2 = J(R, ".claude", "worktrees", "batch-R2");
     W2(R, ".claude/.batch-goal.worktrees.jsonl", fs.readFileSync(J(R, ".claude/.batch-goal.worktrees.jsonl"), "utf8") + jl([{ at: T(7), action: "arm", batch: "R2", conditions: ["甲"], checks: [], armedAt: T(7), armedBy: "sess-exec-0005", checkout: wt2, worktree: "batch-R2" }]));
