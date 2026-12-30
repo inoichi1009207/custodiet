@@ -118,7 +118,8 @@ node --no-warnings scripts/batch-triage.mjs --self-test
    2. 推送(给了 `--push` 且没给 `--no-merge`):仓名在私仓名单里才推,推完 `git ls-remote` 回读,要等于本地基分支。
    3. 欠账探针:这次真的推了、主 checkout 又有 `scripts/verify-prod.mjs` 时,跑 `--debt-only`,没过就停。
    4. 结清:在工作树里 `batch-goal --clear --verdict "N=达成" …`。被拒(`BATCH-GOAL-CLEAR-REFUSED`)时看拒因:执行会话自己补得上的(检查没过、有没提交的改动、登记的决定或成果缺记录、名下还有开着的义务、`review-missing`(改了闸引擎文件而三方没在现值指纹上审齐))当成一次验收不过,还有轮次就回修,没有就停;其余拒因(判不了工作树或义务、检查被改过、批身份或义务账对不上、配置在批内改坏)直接停,不回修。
-   5. 清理:并回过的,先删工作树里的运行时残留(见「已知限制」),`git worktree remove`(不带 `--force`)再 `git branch -d`。失败只记一行。
+   5. 清理:并回过的,先删工作树里的运行时残留(见「已知限制」),`git worktree remove`(不带 `--force`)再 `git branch -d`。失败只记一行。清理之前先把工作树里的运行时台账(批台账、报警台账、误报账、心跳)读进内存,留给下一步。
+9. **记一行**(0.18.0)。关账或停下之后(运行状态与 `runs.jsonl` 写完之后、结果行之前),调 `scripts/batch-rows.mjs` 给这一批记一行、顺手补齐台账里已结清还没有行的批,把这一批那一行打到 stderr。每个字段的来源与空值原因见 [batch-rows.md](batch-rows.md)。记不成只出一行提示,不改退出码,也不改结果行。
 
 ## 看守
 
@@ -187,8 +188,10 @@ node --no-warnings scripts/batch-triage.mjs --self-test
 - `<批号>-r<k>.log`:第 k 次拉起的 stdout / stderr;`<批号>-judge.log`:方向复核。
 - `<批号>-handoff.md`:交接(`--handoff-out` 可改位置)。
 - `<批号>-final.md`(0.17.4):关账或停下时,把最后一次拉起主线上的最后一条助手消息原样写进来,不做任何解析或提取(取不到流式正文时用那次拉起 `result` 事件的文字)。执行会话常在这里写「需要你定的」(要不要接进必经流程、和已有功能重叠要不要留),这些话原先随工作树一起消失。**发车方关账后读一下这个文件**(路径在结果行的 `finalMessage`;停下时交接的「卡在哪」里也写着)。
+- 每次拉起记录(运行状态的 `rounds`)里的 `native`(0.18.0):无头运行 `result` 里的原生字段原样存下——`total_cost_usd`(续接同一会话时是整个会话的累计值)、`num_turns`、`duration_ms`、`duration_api_ms`、`modelUsage`,以及 `permission_denials` 的条数(`permissionDenials`;数组本身带工具入参,不存)。没有 `result` 事件的那次是 `null`。
 - `runs.jsonl`:每次运行结束追加一行:时刻、批号、状态、原因、每次拉起(分类、轮数、花费、耗时、被权限检查拒掉的次数 `denied`)、验收次数、方向复核结果、看守命中(`watch`,没命中为 `null`)、分流判词(`triage`)、累计花费(含分流那次)、模型、`settingSources`、会话号、主尺、总耗时。
 - `triage.jsonl`:分流的账,每出一次判词、每记一笔返工一行(见「分流」一节)。
+- 主检出的 `.claude/.batch-rows.jsonl`(0.18.0,不在这个目录里):每批一行,见上面「流程」第 9 步与 [batch-rows.md](batch-rows.md)。
 
 `--status [<批号>]` 只读地打印这些;有 `finalMessage` 的批,那一行末尾带上它的路径。
 

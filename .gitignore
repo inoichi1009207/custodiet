@@ -22,6 +22,8 @@
 .claude/.write-state.jsonl
 # 发车脚本 batch-run 的运行面与它建的工作树
 .claude/.batch-run/
+# 0.18.0:每批一行(scripts/batch-rows.mjs 落在主检出)
+.claude/.batch-rows.jsonl
 .claude/.fp-audit.lock
 .claude/worktrees/
 node_modules/

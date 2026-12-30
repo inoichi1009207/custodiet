@@ -130,6 +130,8 @@ const FILES = [
   "scripts/batch-triage.mjs",
   // 批 311:规则自动学(离线:压转录 → 认纠正并和规则库比对 → 打分);静态 import lib/batch-ruler 与 batch-triage
   "scripts/rule-learn.mjs",
+  // 0.18.0:每批记一行(读各本台账汇成一行,落 .claude/.batch-rows.jsonl);batch-run 动态载入它(它坏了发车脚本照样起得来)。它 import lib/gate-review、lib/ledger-chain、lib/write-checks
+  "scripts/batch-rows.mjs",
   "scripts/lib/alloc-prompt-id.mjs",
   "scripts/alloc-prompt-id-selftest.mjs",
   "scripts/lib/exit-watchdog.mjs",
@@ -720,6 +722,7 @@ function selfTest() {
     const FP_LOG = "clipboard/codex/fp-audit-last.log";
     const lineCount = (d, l) => (read(d, ".gitignore") || "").split(/\r?\n/).filter((x) => x.trim() === l).length;
     t("316 安装:目标仓 .gitignore 含 clipboard/codex/fp-audit-last.log 一行", lineCount(a, FP_LOG), 1);
+    t("0.18.0 安装:一批一行的脚本装进去;目标仓 .gitignore 忽略它落的 .claude/.batch-rows.jsonl", [read(a, "scripts/batch-rows.mjs") === src("scripts/batch-rows.mjs"), lineCount(a, ".claude/.batch-rows.jsonl")], [true, 1]);
     t("316 安装:末尾提示讲发车脚本要先在主检出根目录配 batch-triage.json 的 directCheck",
       [/scripts\/batch-run\.mjs[^\n]*batch-triage\.json[^\n]*directCheck/.test(r1.err), /\{"directCheck": "[^"]+"\}/.test(r1.err)], [true, true]);
     {
