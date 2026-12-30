@@ -309,7 +309,7 @@ claude plugin install lanes --marketplace inoichi1009207/custodiet
 | 逃生口 | 收尾闸里每条阻断规则可单独关(关账时 P 的 `review-missing` 拒绝不在其中，出路是记一笔 P 误报) | `STOP_CLOSURE_BLOCK_<id>=0` |
 | 红队 agent | 改了闸引擎文件后，用它找「怎样不被这条规则拦住」,每条绕法带最小夹具 | 会话里调用子代理 `_gate-bypass-hunter` |
 
-批级完成条件的次序：武装 → 干活 → 逐条写「条件N: 达成/未达成/不适用」→ **提交** → 最后 `node --no-warnings scripts/batch-goal.mjs --clear`。先 `--clear` 再提交会被 K0 拦。
+批级完成条件的次序：武装 → 干活 → 逐条写「条件N: 达成/未达成/不适用」→ **提交** → 最后 `node --no-warnings scripts/batch-goal.mjs --clear`。先 `--clear` 再提交会被 K0 拦。逐条裁决也可以写在结清命令上(`--clear --verdict "1=达成" --verdict "2=不适用:理由"`);关账时 K0 认对话里本批开工之后写的逐条裁决,加上结清命令登记的裁决,上一批写的不算(0.17.6 起)。
 
 #### lanes
 

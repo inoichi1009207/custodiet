@@ -235,24 +235,7 @@ function readBatchGoal() {
   //     追加 `{action:"clear", batch, conditions}`,那才是「确实关掉过一个有条件的批」的证据。
   if (g && g.cleared && !Array.isArray(g.conditions)) {
     try {
-      const lines = fs.readFileSync(bgPath(".claude/.batch-goal.jsonl"), "utf8").trim().split("\n");
-      const last = JSON.parse(lines[lines.length - 1]);
-      // ⚠️ **末行的批号必须与状态文件一致**(grill:edge-cases E6)。
-      //   `journal()` 的 `catch {}` 把写失败整个吞掉,而 `atomicWrite` 照常成功、
-      //   CLI 照常 exit 0(Windows 上文件被占用即触发)⇒ 陈旧的旧批 clear 行
-      //   会顶替成本轮证据,豁免照发,**没有任何一处会说出来**。
-      //   `--clear` 现在把批号写进状态文件,这里对一次就能识破。
-      //   对不上 ⇒ 不补 `closedConditions` ⇒ K0 照常命中(fail-closed 那侧)。
-      const sameBatch = (last?.batch ?? null) === (g.batch ?? null);
-      if (last?.action === "clear" && Array.isArray(last.conditions) && sameBatch) {
-        // 只补 `closedConditions`,**不冒充 `conditions`**:
-        // 「当前武装着这些条件」与「刚关掉的那批曾有这些条件」是两件事,混了 K 会误响。
-        g = { ...g, batch: last.batch ?? null, closedConditions: last.conditions };
-        // 批 258(codex 258-cond2-r1 发现 1):结清态没有 armedAt ⇒ W 按批切交付物的判据退回整窗口,上一批的交付物又算回来。
-        //   补回这一批**最早一次**武装的时刻,放独立键 `clearedArmedAt`(不冒充 armedAt:P / K 等按 armedAt 判「武装中」的读者不受影响)。
-        const first = clearedArmedAtOf(lines, last.batch);
-        if (first) g = { ...g, clearedArmedAt: first };
-      }
+      g = clearedFromJournal(g, fs.readFileSync(bgPath(".claude/.batch-goal.jsonl"), "utf8").trim().split("\n"));
     } catch { /* 台账读不到 ⇒ 维持现状,fail-closed 那侧 */ }
   }
   // 批 253(红队 BP-2):盘上是武装态时,若台账末尾是「结清某批 → 武装本批」,补上刚关掉那批的条件,
@@ -390,6 +373,34 @@ export function fpConfirmedById(ledger) {
  *  批 253b(红队 BP-14):旧实现只看「最后 arm 行的前一行」,同轮 clear 253 → arm 254 → `--arm 254 --force`
  *    重开时前一行是 arm 254 ⇒ 补不出 ⇒ K 阻断误报「取不到」。
  *  残余:最后 arm 与当前批号对不上(盘上状态与台账不同步)⇒ 不补,照旧报取不到。 */
+/** 结清态从台账补「刚关掉的这一批」(原在 readBatchGoal 内联,批 321 抽成纯函数供自测直接喂行;判法不变,只多补 closedVerdicts)。
+ *  `lines` = 台账各行原文;末行解析失败 ⇒ 抛(调用方按读不到处理,维持现状)。 */
+export function clearedFromJournal(g, lines) {
+  const last = JSON.parse(lines[lines.length - 1]);
+  // ⚠️ **末行的批号必须与状态文件一致**(grill:edge-cases E6)。
+  //   `journal()` 的 `catch {}` 把写失败整个吞掉,而 `atomicWrite` 照常成功、
+  //   CLI 照常 exit 0(Windows 上文件被占用即触发)⇒ 陈旧的旧批 clear 行
+  //   会顶替成本轮证据,豁免照发,**没有任何一处会说出来**。
+  //   `--clear` 现在把批号写进状态文件,这里对一次就能识破。
+  //   对不上 ⇒ 不补 `closedConditions` ⇒ K0 照常命中(fail-closed 那侧)。
+  const sameBatch = (last?.batch ?? null) === (g.batch ?? null);
+  if (last?.action === "clear" && Array.isArray(last.conditions) && sameBatch) {
+    // 只补 `closedConditions`,**不冒充 `conditions`**:
+    // 「当前武装着这些条件」与「刚关掉的那批曾有这些条件」是两件事,混了 K 会误响。
+    g = { ...g, batch: last.batch ?? null, closedConditions: last.conditions };
+    // 批 321(D11):同一道批号核对之后才补 clear 行里登记的逐条裁决(`--clear --verdict`);批号对不上 ⇒ 连 closedConditions 都不补,
+    //   裁决自然不算。不是数组 ⇒ 不补(K0 只靠正文那条路)。逐项形状由 gate-ctx 归一时再筛。
+    if (Array.isArray(last.verdicts)) g = { ...g, closedVerdicts: last.verdicts };
+    // 批 321 r2(红队 BP-1 / 跨模型 C3):结清行写下的时刻一并带上——K0 只在它落在本轮之内时才认这行的裁决
+    //   (旧结清行 + 之后某轮被拒的空 --clear / echo 打印的关账命令,不得拿上一批的台账裁决放行)
+    if (typeof last.at === "string") g = { ...g, closedAt: last.at };
+    // 批 258(codex 258-cond2-r1 发现 1):结清态没有 armedAt ⇒ W 按批切交付物的判据退回整窗口,上一批的交付物又算回来。
+    //   补回这一批**最早一次**武装的时刻,放独立键 `clearedArmedAt`(不冒充 armedAt:P / K 等按 armedAt 判「武装中」的读者不受影响)。
+    const first = clearedArmedAtOf(lines, last.batch);
+    if (first) g = { ...g, clearedArmedAt: first };
+  }
+  return g;
+}
 /** 结清态的「本批从何时起」(批 258,W 的 `clearedArmedAt`):台账从末尾的 clear 行往前走,收集同批号的 arm 行,
  *  遇到更早的 clear 行或别批的 arm 行即停,取最早那条 arm 的 `at`。取不到 ⇒ null(W 退回整窗口,偏严)。 */
 export function clearedArmedAtOf(rows, batch) {
@@ -5012,6 +5023,55 @@ function selfTest() {
         clearedArmedAtOf([jr({ action: "clear", batch: "257", at: "T0" }), jr({ action: "arm", batch: "258", at: "T1" }), jr({ action: "decision", batch: "258", at: "T2" }),
           jr({ action: "arm", batch: "258", at: "T3" }), jr({ action: "clear", batch: "258", at: "T4" })], "258"), "T1");
       hp("结清态武装时刻:前面是别批的 arm ⇒ 停在那里", clearedArmedAtOf([jr({ action: "arm", batch: "257", at: "T0" }), jr({ action: "clear", batch: "258", at: "T4" })], "258"), null);
+      // 批 321(D11):结清态从台账补「刚关掉的这一批」时,clear 行登记的逐条裁决只在批号一致时随行补上
+      {
+        const V2 = [{ n: 1, verdict: "达成" }, { n: 2, verdict: "不适用", why: "x" }];
+        const st = { cleared: true, batch: "321" };
+        const arm = jr({ action: "arm", batch: "321", at: "2026-12-01T10:00:00Z" });
+        const cf = (lines) => { try { const r = clearedFromJournal(st, lines); return [r.closedConditions?.length ?? null, r.closedVerdicts ?? null, r.clearedArmedAt ?? null]; } catch { return "throw"; } };
+        hp("321 D11 台账裁决:同批 clear 行 ⇒ 补条件、裁决、武装时刻",
+          JSON.stringify(cf([arm, jr({ action: "clear", batch: "321", conditions: ["甲", "乙"], verdicts: V2 })])), JSON.stringify([2, V2, "2026-12-01T10:00:00Z"]));
+        hp("321 D11(c) 台账裁决:clear 行是别的批号 ⇒ 条件与裁决都不补",
+          JSON.stringify(cf([arm, jr({ action: "clear", batch: "320", conditions: ["甲", "乙"], verdicts: V2 })])), JSON.stringify([null, null, null]));
+        hp("321 D11 台账裁决:clear 行没有 verdicts(只用正文对照的关账)⇒ 只补条件",
+          JSON.stringify(cf([arm, jr({ action: "clear", batch: "321", conditions: ["甲"] })])), JSON.stringify([1, null, "2026-12-01T10:00:00Z"]));
+        hp("321 D11(f) 台账裁决:verdicts 不是数组 ⇒ 不补(K0 只靠正文)",
+          JSON.stringify(cf([arm, jr({ action: "clear", batch: "321", conditions: ["甲"], verdicts: "1=达成" })])), JSON.stringify([1, null, "2026-12-01T10:00:00Z"]));
+        hp("321 D11(f) 台账末行读不懂 ⇒ 抛(readBatchGoal 按读不到处理,维持现状)", cf([arm, "{not json"]), "throw");
+        hp("321 D11 台账末行不是 clear(结清落盘晚于收尾)⇒ 不补", JSON.stringify(cf([arm])), JSON.stringify([null, null, null]));
+        // r2(跨模型 C1):同一轮「上批复盘,条件1:达成」→ 武装新批 → 提交 → 不带裁决结清 → 「关账。」。
+        //   实时喂法(text = 本轮正文 ∪ 官方最后一条的合并串)与只喂转录条目的喂法判定一致:武装之前写的不算 ⇒ 都拦;
+        //   对照写在武装之后 ⇒ 都放行。
+        {
+          const T = (m, s = 0) => `2026-12-02T10:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}Z`;
+          const say = (at, t) => ({ type: "assistant", timestamp: at, message: { content: [{ type: "text", text: t }] } });
+          const sh = (at, cmd) => ({ type: "assistant", timestamp: at, message: { content: [{ type: "tool_use", id: `c-${at}`, name: "Bash", input: { command: cmd } }] } });
+          const seq = (verdictAfterArm) => [
+            { type: "user", timestamp: T(0), origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "做完就关账" }] } },
+            say(T(1), "上批复盘,条件1:达成"),
+            sh(T(2), "node --no-warnings scripts/batch-goal.mjs --arm 322 --cond 甲"),
+            sh(T(3), "git commit -m x"),
+            ...(verdictAfterArm ? [say(T(4), "条件1:达成")] : []),
+            sh(T(5), "node --no-warnings scripts/batch-goal.mjs --clear"),
+            say(T(6), "关账。"),
+          ];
+          const bg = { cleared: true, batch: "322", closedConditions: ["甲"], clearedArmedAt: T(2, 1), closedAt: T(5, 1) };
+          const k0 = (es, live) => run(null, { entries: es, turn: es, batchGoal: bg,
+            ...(live ? { text: (() => { const tt = assistantText(es); return tt.includes("关账。") ? tt : `${tt}\n关账。`; })() } : {}) })
+            .filter((f) => f.id === "K0").map((f) => !!f.block);
+          hp("321 r2 C1:武装前的对照不算——实时喂法 / 只喂条目 都拦", [k0(seq(false), true), k0(seq(false), false)], [[true], [true]]);
+          hp("321 r2 C1:对照写在武装之后——实时喂法 / 只喂条目 都放行", [k0(seq(true), true), k0(seq(true), false)], [[], []]);
+          // 转录落后、最后一条只在官方字段里:那一段照算(它是本轮最后说的话)
+          hp("321 r2 C1:官方最后一条带对照、转录里还没有 ⇒ 实时喂法放行",
+            k0(seq(false).slice(0, -1), false).length === 1 && run(null, { entries: seq(false).slice(0, -1), turn: seq(false).slice(0, -1), batchGoal: bg,
+              text: `${assistantText(seq(false).slice(0, -1))}\n条件1:达成。关账。` }).filter((f) => f.id === "K0").length === 0, true);
+        }
+        hp("321 r2 台账裁决:同批 clear 行带上写下的时刻;别批 / 无 at ⇒ 不带",
+          [clearedFromJournal(st, [arm, jr({ action: "clear", batch: "321", conditions: ["甲"], at: "2026-12-01T11:00:00Z" })]).closedAt ?? null,
+            clearedFromJournal(st, [arm, jr({ action: "clear", batch: "320", conditions: ["甲"], at: "2026-12-01T11:00:00Z" })]).closedAt ?? null,
+            clearedFromJournal(st, [arm, jr({ action: "clear", batch: "321", conditions: ["甲"] })]).closedAt ?? null],
+          ["2026-12-01T11:00:00Z", null, null]);
+      }
       // 批 258 条件 4:误报率表——撤回按规则扣、待修门槛 ≥20 次且 ≥15%
       {
         const al = [...Array(20)].map(() => ({ ids: ["S"] })).concat([...Array(10)].map(() => ({ ids: ["K"] })));
@@ -6079,7 +6139,10 @@ if (argv[0] === "--audit") {
       if (row.action === "arm") g = { batch: row.batch ?? null, cleared: false, armedAt: row.at,
         conditions: Array.isArray(row.conditions) ? row.conditions : [] };
       else if (row.action === "clear") g = { batch: row.batch ?? null, cleared: true,
-        closedConditions: Array.isArray(row.conditions) ? row.conditions : [] };
+        closedConditions: Array.isArray(row.conditions) ? row.conditions : [],
+        // 批 321(D11):clear 行登记的逐条裁决随行带上(批号即本行批号,同一行内天然一致)
+        ...(Array.isArray(row.verdicts) ? { closedVerdicts: row.verdicts } : {}),
+        ...(typeof row.at === "string" ? { closedAt: row.at } : {}) };
     }
     return g;
   };

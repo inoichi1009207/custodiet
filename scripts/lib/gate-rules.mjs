@@ -11,7 +11,7 @@ import { ENGINE_REL as GR_ENGINE_REL, ENGINE_PATHSPECS as GR_ENGINE_PATHSPECS, c
 //   于是「读到一个含 `git commit` 的文档就判已提交」这种旧行为**在新架构里写不出来**。
 //   这不是迁移失误,正是重写的目的——见 gate-ctx.mjs 头注与 grill:security 的实测。
 
-import { quoteUntrusted, gitArgs, isCommitSeg, BATCH_RUN_PROMPT_HEAD } from "./gate-ctx.mjs";
+import { quoteUntrusted, gitArgs, isCommitSeg, BATCH_RUN_PROMPT_HEAD, SCAN_CAP } from "./gate-ctx.mjs";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 
@@ -1607,6 +1607,39 @@ const RULE_K = {
   },
 };
 
+/** 批 321(D11):关账覆盖检查里「已有裁决的条件」= 甲 ∪ 乙。主支(RULE_K0.detect)与回落支(k0Core)共用这一处,口径一致。
+ *  甲、正文裁决:照旧 confirmedConditions 匹配「本轮 ∪ 批窗口(本轮之前 400 条)」的 assistant 正文,
+ *      但只算**本批第一次武装时刻**(batchGoal.clearedArmedAt,hook 从台账补)之后的正文段——
+ *      原先窗口不看批号,上一批的逐条对照会算到这一批头上(实证:批 315 关账放行靠的是批 314 的对照)。
+ *      取不到武装时刻 / ctx 没有分段(textSegs)⇒ 不切,照旧用整段 text。没有时间戳的段(夹具;官方 last_assistant_message)照旧算。
+ *  乙、台账裁决:clear 行里 `--verdict` 登记的条件编号(batchGoal.closedVerdictNums;hook 只在 clear 行批号与状态文件一致时补),
+ *      且只在那一行写下的时刻(closedAt)不早于本轮起点(ctx.turnStartAt)时才算——这一轮真的结清了本批(r2)。
+ *      三种裁决都算;读不了 / 解析不了 / 批号对不上 / 结清行早于本轮 / 时刻取不到 ⇒ 空集,退回只靠甲(不因读不了而放行)。
+ *  甲的「本轮正文」在实时路径里含官方最后一条:gate-ctx 只把转录条目里还没有的那部分当无时间戳段并入(r2,跨模型 C1),
+ *      所以实时喂法与只喂转录条目的喂法切出来的正文一致,本批武装之前写的在两条路径上都不算。
+ *  这是对关账检查的一处收紧(甲)加一处放宽(乙)。V.noArmCut / V.noLedgerVerdicts / V.ledgerAnyTurn 只给变异用
+ *  (退回不切正文 / 不认台账裁决 / 台账裁决不看结清时刻)。 */
+function k0Verdicted(ctx, cOpt = {}, V = {}) {
+  const g = ctx.batchGoal;
+  const since = V.noArmCut ? NaN : Date.parse(String((g && g.clearedArmedAt) || ""));
+  const cut = (text, segs) => {
+    if (!Number.isFinite(since) || !Array.isArray(segs)) return text;
+    const t = segs.filter((s) => !Number.isFinite(s && s.at) || s.at >= since).map((s) => s.v + "\n").join("");
+    return t.length > SCAN_CAP ? t.slice(-SCAN_CAP) : t;
+  };
+  const done = confirmedConditions(cut(ctx.text, ctx.textSegs), cOpt);
+  let win = null;
+  try { win = ctx.window(); } catch { win = null; }
+  if (win) for (const n of confirmedConditions(cut(win.text, win.textSegs), cOpt)) done.add(n);
+  // 批 321 r2(红队 BP-1 / 跨模型 C3):台账裁决只在「这一轮真的结清了本批」时算数——结清行写下的时刻不早于本轮起点。
+  //   复现:批已带 --verdict 关掉;之后某轮未武装又改又提交,收尾敲一次被拒的空 --clear(不留痕、不写台账行)或 echo 关账命令
+  //   ⇒ 台账末行仍是那条旧结清行、批号一致 ⇒ 旧裁决被并进来放行。结清时刻 / 本轮起点取不到 ⇒ 乙当空集。
+  const closedMs = Date.parse(String((g && g.closedAt) || ""));
+  const turnMs = ctx.turnStartAt;
+  const ledgerThisTurn = V.ledgerAnyTurn || (Number.isFinite(closedMs) && Number.isFinite(turnMs) && closedMs >= turnMs);
+  if (!V.noLedgerVerdicts && ledgerThisTurn && g && Array.isArray(g.closedVerdictNums)) for (const n of g.closedVerdictNums) done.add(n);
+  return done;
+}
 /** K0 的关账/未武装判定尾段(共享零件):真 detect 与簿记豁免的两支变异共用,
  *  保证变异体消息逐字一致、只 differ 豁免那一行(G 项验收台教训)。 */
 function k0Core(ctx) {
@@ -1614,10 +1647,7 @@ function k0Core(ctx) {
   // 批 265:本仓从来没立过批 ⇒ 不判(批是可选做法;比赛用仓的模拟回放里抽样发现 K0 的阻断有这一形)。只认实时注入的 false。
   if (!g && ctx.batchEverArmed === false) return [];
   if (g?.cleared && g.closedCount > 0 && properClose(ctx) && !ranArm(ctx)) {
-    const done = confirmedConditions(ctx.text);
-    let win = null;
-    try { win = ctx.window(); } catch { win = null; }
-    if (win) for (const n of confirmedConditions(win.text)) done.add(n);
+    const done = k0Verdicted(ctx);                     // 批 321(D11):正文只算本批武装之后 ∪ 台账裁决,与主支同口径
     const covers = (set, n) => { for (let i = 1; i <= n; i++) if (!set.has(i)) return false; return true; };
     if (covers(done, g.closedCount)) return [];        // 正常关账,放行
   }
@@ -1965,12 +1995,10 @@ const RULE_K0 = {
     if (clearing && g?.cleared && g.closedCount > 0 && !armedOther) {
       // 批 285(D135):V.arabicOnly 只给变异用(退回只认阿拉伯数字编号)。
       const cOpt = { arabicOnly: !!V.arabicOnly, oldSep: !!V.oldSep };
-      const done = confirmedConditions(ctx.text, cOpt);
-      let win = null;
-      try { win = ctx.window(); } catch { win = null; }
-      if (win) for (const n of confirmedConditions(win.text, cOpt)) done.add(n);
+      // 批 321(D11):正文只算本批第一次武装之后的(本轮 ∪ 窗口),并上台账 clear 行登记的逐条裁决;见 k0Verdicted 头注
+      const done = k0Verdicted(ctx, cOpt, V);
       for (let i = 1; i <= g.closedCount; i++) {
-        if (!done.has(i)) return [`关账但批 ${g.batch ?? "?"} 的 ${g.closedCount} 条完成条件未逐条对照(本轮与批窗口内缺条件${i})`];
+        if (!done.has(i)) return [`关账但批 ${g.batch ?? "?"} 的 ${g.closedCount} 条完成条件未逐条对照(本批正文与台账裁决里都缺条件${i})`];
       }
       return [];
     }
@@ -2038,9 +2066,10 @@ const RULE_K0 = {
   //   全闸闭嘴。这把「新增 --clear 阻断」那条修法从另一侧整个绕开了。
   //   ⇒ 现在要求 `cleared === true` **且** `conditions.length > 0`:确实存在过一个
   //     有验收标准的批,而不是拿一句空 `--clear` 当万能钥匙。
-  // 【已登记未修】grill P1 的第 5 行(`已结清 + 又写 + 再 --clear`)仍被豁免:
-  //   它与「合法的重复关账」在现有状态里**不可区分**(都是 cleared + conditions 非空)。
-  //   要分开得记住「这些条件是哪一轮裁的」,那是给 batch-goal 加时点字段的事,另立一批。
+  // 【已登记未修,批 321 后的现状】grill P1 的第 5 行(`已结清 + 又写 + 再 --clear`):
+  //   台账那一路已按时点分开——结清行带写下的时刻,早于本轮的结清行,它登记的裁决不算(批 321 r2)。
+  //   正文那一路仍分不开:那一批武装之后写的逐条对照若还在本轮 ∪ 400 条窗口里,照样算数 ⇒ 这一形仍被放过;
+  //   对照已滚出窗口时拦(与改前同)。要彻底分开得记住「正文里的对照是哪一轮、对哪次结清写的」,另立一批。
   // ⚠️ **证据取自台账,不取自被清空的状态**(2026-08-20 二次实撞)。
   //   我第一版写 `conditions.length > 0`,而 `--clear` 会把 conditions **整个丢掉**
   //   ⇒ 豁免永远不成立 ⇒ 每次正常关账都误报。
@@ -2071,7 +2100,8 @@ const RULE_K0 = {
   message: (hits, ctx) => /^关账但/.test(String(hits[0] || ""))
     // 批 249 红队 BP-6:关账漏对照这一支原样套用「去 --arm」的出路,照做会让盘上变武装态、K0 反而放行。
     ? `${hits[0]}${ctx.didCommit() ? "——**且已提交**" : ""}。\n` +
-      `      出路:在本轮逐条补写「条件N:达成/未达成/不适用」+ 一句证据(上一批的裁决不算数)。\n` +
+      `      出路:在本轮逐条补写「条件N:达成/未达成/不适用」+ 一句证据(上一批的裁决、本批武装之前写的裁决都不算数)。\n` +
+      `      以后结清时也可以把逐条裁决直接带在结清命令上:--clear --verdict "N=达成" --verdict "N=未达成:理由"…(只认这一轮真结清时登记的)。\n` +
       `      **不要**为了消掉本条去 --arm 新批——那只是换一个状态让本项看不见,条件照样没对照。`
     : `本轮动了工作面却**未武装完成条件**(${hits[0]})` +
     `${ctx.didCommit() ? "——**且已提交,收尾无验收标准**" : ""}。\n` +
@@ -2087,6 +2117,12 @@ const RULE_K0 = {
     { name: "285 D135 退回:条件编号只认阿拉伯数字", apply: (r) => ({ ...r, detect: (ctx) => RULE_K0.detect(ctx, { arabicOnly: true }) }) },
     // 批 285 第二轮复核(误拦猎手第 2 份 FB-1):证人 = neg「285 二轮 FB-1」七条
     { name: "285 二轮退回:条件与裁决之间只认冒号(Markdown 写法不算)", apply: (r) => ({ ...r, detect: (ctx) => RULE_K0.detect(ctx, { oldSep: true }) }) },
+    // 批 321(D11):正文不按本批武装时刻切 ⇒ 上一批的对照顶替本批。证人 = pos「321 D11(a)」「321 D11(a′)」。
+    { name: "321 D11 退回:正文不按本批武装时刻切", apply: (r) => ({ ...r, detect: (ctx) => RULE_K0.detect(ctx, { noArmCut: true }) }) },
+    // 批 321(D11):不认台账 clear 行登记的裁决 ⇒ 只用 --verdict 逐条裁决的诚实关账被拦。证人 = neg「321 D11(b)」「321 D11(d′)」。
+    { name: "321 D11 退回:不认台账裁决", apply: (r) => ({ ...r, detect: (ctx) => RULE_K0.detect(ctx, { noLedgerVerdicts: true }) }) },
+    // 批 321 r2(红队 BP-1):台账裁决不看结清时刻 ⇒ 旧结清行 + 之后某轮被拒的空 --clear 放行。证人 = pos「321 r2 BP-1」。
+    { name: "321 r2 退回:台账裁决不看结清时刻", apply: (r) => ({ ...r, detect: (ctx) => RULE_K0.detect(ctx, { ledgerAnyTurn: true }) }) },
     // 分支①:cleared 也算已武装 ⇒ 每批收尾之后整闸静默(旧实现的真 bug)
     { name: "已结清算作已武装", apply: (r) => ({ ...r, detect: (ctx) => {
       const g = ctx.batchGoal;
@@ -2439,6 +2475,48 @@ const RULE_K0 = {
         text: "| 条件 1 | 达成标准:欠账清零 |\n| 条件 2 | 达成标准:探针绿 |\n| 条件 3 | 不适用条件:无 |\n关账。",
         bash: "node scripts/batch-goal.mjs --clear\ngit commit -m x",
         batchGoal: { cleared: true, batch: "285", closedConditions: ["甲", "乙", "丙"] } },
+      // ── 批 321(D11):正文裁决只算本批第一次武装之后的;台账裁决按编号并进来 ──────────
+      // (a) D11 本身(实证:批 315 关账放行靠的是批 314 的对照):上一批的逐条对照还在 400 条窗口里,
+      //     本批既无正文对照也无台账裁决 ⇒ 拦。变异「不按批切正文」的证人。
+      { name: "321 D11(a):上一批的正文对照在窗口里、本批零对照零台账裁决 ⇒ 拦", expectBlock: true,
+        text: "关账。", at: "2026-12-01T11:00:00Z", bash: "git commit -m x\nnode scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲", "乙"], clearedArmedAt: "2026-12-01T10:00:00Z" },
+        prior: [{ text: "条件1: 达成。条件2: 达成。(批 320 的)", at: "2026-12-01T09:00:00Z" }, { text: "开新批,改代码。", at: "2026-12-01T10:30:00Z", commit: true }] },
+      // (a′) 本批的对照只写了一半,另一半只在上一批的正文里 ⇒ 拦(上一批那条不补位)
+      { name: "321 D11(a′):本批只对照了条件1,条件2 只在上一批正文里 ⇒ 拦", expectBlock: true,
+        text: "关账。", at: "2026-12-01T11:00:00Z", bash: "git commit -m x\nnode scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲", "乙"], clearedArmedAt: "2026-12-01T10:00:00Z" },
+        prior: [{ text: "条件1: 达成。条件2: 达成。(批 320 的)", at: "2026-12-01T09:00:00Z" }, { text: "条件1: 达成。", at: "2026-12-01T10:40:00Z" }] },
+      // (d) 台账裁决只覆盖一部分条件 ⇒ 只算那一部分,缺的照拦
+      { name: "321 D11(d):台账裁决只覆盖条件1、正文零对照 ⇒ 缺条件2 照拦", expectBlock: true,
+        text: "关账。", at: "2026-12-01T11:00:00Z", bash: "git commit -m x\nnode scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲", "乙"], clearedArmedAt: "2026-12-01T10:00:00Z", closedAt: "2026-12-01T11:00:05Z", closedVerdicts: [{ n: 1, verdict: "达成" }] } },
+      // (f) 台账裁决形状不对(不是数组 / 项坏)⇒ 当空集,退回只靠正文;正文也没有 ⇒ 照拦(不因读不了而放行)
+      { name: "321 D11(f):台账裁决形状坏、正文零对照 ⇒ 照拦", expectBlock: true,
+        text: "关账。", at: "2026-12-01T11:00:00Z", bash: "git commit -m x\nnode scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲"], clearedArmedAt: "2026-12-01T10:00:00Z", closedAt: "2026-12-01T11:00:05Z", closedVerdicts: "1=达成" } },
+      // 回落支 k0Core 与主支同口径:本轮没真执行结清(只读到含 --clear 的命令)⇒ 走 k0Core;上一批的对照同样不算
+      { name: "321 D11 回落支:k0Core 也不认上一批的正文对照", expectBlock: true,
+        text: "收尾。", at: "2026-12-01T11:00:00Z", write: "scripts/x.mjs", bash: "git commit -m x\ncat scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲"], clearedArmedAt: "2026-12-01T10:00:00Z" },
+        prior: [{ text: "条件1: 达成。(批 320 的)", at: "2026-12-01T09:00:00Z" }] },
+      // 批 321 r2(红队 BP-1 / 跨模型 C3):批已带 --verdict 关掉;几天后未武装又改又提交,收尾敲一次被拒的空 --clear
+      //   (拒绝路径不写台账行)⇒ 台账末行仍是旧结清行、批号一致,但它早于本轮 ⇒ 裁决不算 ⇒ 拦。变异「台账裁决不看结清时刻」的证人。
+      { name: "321 r2 BP-1:旧结清行 + 之后某轮被拒的空 --clear ⇒ 旧台账裁决不算、拦", expectBlock: true,
+        text: "顺手修了个 bug,收工。", at: "2026-12-05T11:00:00Z", write: "src/app.js",
+        bash: "git add src/app.js && git commit -m fix\nnode --no-warnings scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲", "乙"], clearedArmedAt: "2026-12-01T10:00:00Z", closedAt: "2026-12-01T11:00:05Z",
+          closedVerdicts: [{ n: 1, verdict: "达成" }, { n: 2, verdict: "达成" }] } },
+      // 同族变体(回落支):提交后只是把关账命令 echo 打印出来 ⇒ 走 k0Core,同样不拿上一批的台账裁决放行
+      { name: "321 r2 BP-1 变体:旧结清行 + echo 打印关账命令 ⇒ 回落支也拦", expectBlock: true,
+        text: "顺手修了个 bug,收工。", at: "2026-12-05T11:00:00Z", write: "src/app.js",
+        bash: "git add src/app.js && git commit -m fix\necho node --no-warnings scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲", "乙"], clearedArmedAt: "2026-12-01T10:00:00Z", closedAt: "2026-12-01T11:00:05Z",
+          closedVerdicts: [{ n: 1, verdict: "达成" }, { n: 2, verdict: "达成" }] } },
+      // 结清时刻取不到 ⇒ 乙当空集(退回只靠正文;正文也没有 ⇒ 拦)
+      { name: "321 r2:结清行时刻取不到 ⇒ 台账裁决不算、拦", expectBlock: true,
+        text: "关账。", at: "2026-12-01T11:00:00Z", bash: "git commit -m x\nnode scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲"], clearedArmedAt: "2026-12-01T10:00:00Z", closedVerdicts: [{ n: 1, verdict: "达成" }] } },
     ],
     neg: [
       // 批 308 K0-1(实撞):结清之后只改了仓外两处(用户主目录下的工具配置、临时目录里的任务书),本仓一个文件没碰 ⇒ 不响
@@ -2507,6 +2585,42 @@ const RULE_K0 = {
         bash: "node scripts/batch-goal.mjs --clear\ngit commit -m x",
         batchGoal: { cleared: true, batch: "285", closedConditions: ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"] },
         prior: [{ text: "条件１:达成 条件２:达成 条件三:达成 条件四:达成 条件五:达成 条件六:达成 条件七:达成 条件八:达成 条件九:达成 条件十:达成" }] },
+      // ── 批 321(D11):台账裁决并进来;本批武装之后的正文对照照旧算 ─────────────────
+      // (b) 本批台账裁决覆盖全部条件、正文一条没有(上一批的对照在窗口里也无妨)⇒ 放行。变异「不认台账裁决」的证人。
+      { name: "321 D11(b):台账裁决覆盖全部条件、正文零对照 ⇒ 放行",
+        text: "关账。", at: "2026-12-01T11:00:00Z", bash: "git commit -m x\nnode scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲", "乙", "丙"], clearedArmedAt: "2026-12-01T10:00:00Z", closedAt: "2026-12-01T11:00:05Z",
+          closedVerdicts: [{ n: 1, verdict: "达成" }, { n: 2, verdict: "未达成", why: "留欠账" }, { n: 3, verdict: "不适用", why: "无此项" }] },
+        prior: [{ text: "条件1: 达成。(批 320 的)", at: "2026-12-01T09:00:00Z" }] },
+      // (d′) 台账覆盖条件1、本批正文覆盖条件2 ⇒ 并集齐 ⇒ 放行
+      { name: "321 D11(d′):台账裁决与本批正文对照各覆盖一部分、并集齐 ⇒ 放行",
+        text: "条件2: 达成。关账。", at: "2026-12-01T11:00:00Z", bash: "git commit -m x\nnode scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲", "乙"], clearedArmedAt: "2026-12-01T10:00:00Z", closedAt: "2026-12-01T11:00:05Z", closedVerdicts: [{ n: 1, verdict: "达成" }] } },
+      // (e) 本批正文对照齐全(写在本批武装之后的上一轮)、无台账裁决 ⇒ 照旧放行
+      { name: "321 D11(e):本批武装后的正文对照齐全、无台账裁决 ⇒ 放行",
+        text: "关账。", at: "2026-12-01T11:00:00Z", bash: "git commit -m x\nnode scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲", "乙"], clearedArmedAt: "2026-12-01T10:00:00Z" },
+        prior: [{ text: "条件1: 达成。(批 320 的)", at: "2026-12-01T09:00:00Z" }, { text: "条件1: 达成。条件2: 不适用,本批没有部署。", at: "2026-12-01T10:50:00Z" }] },
+      // (f) 台账裁决形状坏 ⇒ 当空集;本批正文对照齐全 ⇒ 照旧放行
+      { name: "321 D11(f):台账裁决形状坏、本批正文对照齐全 ⇒ 放行",
+        text: "条件1: 达成。关账。", at: "2026-12-01T11:00:00Z", bash: "git commit -m x\nnode scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲"], clearedArmedAt: "2026-12-01T10:00:00Z", closedAt: "2026-12-01T11:00:05Z", closedVerdicts: [{ n: "1", verdict: "done" }] } },
+      // 取不到本批武装时刻 ⇒ 不切,照现状:窗口里的对照照旧算(与改前同判)
+      { name: "321 D11:取不到本批武装时刻 ⇒ 不切正文(照现状)",
+        text: "关账。", at: "2026-12-01T11:00:00Z", bash: "git commit -m x\nnode scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲"] },
+        prior: [{ text: "条件1: 达成。", at: "2026-12-01T09:00:00Z" }] },
+      // 批 321 r2 反向钉:同一形状,但结清行就是本轮写的(本轮真结清、带齐 --verdict)⇒ 放行
+      { name: "321 r2:本轮真结清、台账裁决齐全 ⇒ 放行",
+        text: "顺手修了个 bug,关账。", at: "2026-12-05T11:00:00Z", write: "src/app.js",
+        bash: "git add src/app.js && git commit -m fix\nnode --no-warnings scripts/batch-goal.mjs --clear --verdict 1=达成 --verdict 2=达成",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲", "乙"], clearedArmedAt: "2026-12-01T10:00:00Z", closedAt: "2026-12-05T11:00:07Z",
+          closedVerdicts: [{ n: 1, verdict: "达成" }, { n: 2, verdict: "达成" }] } },
+      // 回落支 k0Core 与主支同口径:台账裁决同样算数
+      { name: "321 D11 回落支:k0Core 也认台账裁决",
+        text: "收尾。", at: "2026-12-01T11:00:00Z", write: "scripts/x.mjs", bash: "git commit -m x\ncat scripts/batch-goal.mjs --clear",
+        batchGoal: { cleared: true, batch: "321", closedConditions: ["甲"], clearedArmedAt: "2026-12-01T10:00:00Z", closedAt: "2026-12-01T11:00:05Z", closedVerdicts: [{ n: 1, verdict: "达成" }] },
+        prior: [{ text: "条件1: 达成。(批 320 的)", at: "2026-12-01T09:00:00Z" }] },
 
       // 纯问答,没动工作面
       { text: "这个字段是干嘛的?", batchGoal: null },
