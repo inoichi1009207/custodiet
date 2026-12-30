@@ -60,7 +60,7 @@ node --no-warnings scripts/batch-rows.mjs --self-test       (npm run selftest:ba
 | `not-closed` | 批没结清(发车脚本停下的批:主尺、P 的结论只在关账时有) |
 | `not-batch-run` | 交互会话里开的批,没有发车脚本的运行记录 |
 | `no-sessions` | 武装行没记武装者会话号,归不了属 |
-| `transcript-absent` | 会话转录不在(官方缺省 30 天清理) |
+| `transcript-absent` | 会话转录不在(官方缺省 30 天清理);子代理的记录读不懂(认不出是哪种子代理)时也用这个码 |
 | `no-attribution` | 记录只对得上时间窗口,没有会话号也没有批号,不算进本批 |
 | `jobs-cleaned` | codex 作业目录里早于本批的记录可能已被清掉 |
 | `no-source` | 没有结构化来源 |

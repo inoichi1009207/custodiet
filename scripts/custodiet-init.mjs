@@ -130,7 +130,7 @@ const FILES = [
   "scripts/batch-triage.mjs",
   // 批 311:规则自动学(离线:压转录 → 认纠正并和规则库比对 → 打分);静态 import lib/batch-ruler 与 batch-triage
   "scripts/rule-learn.mjs",
-  // 0.18.0:每批记一行(读各本台账汇成一行,落 .claude/.batch-rows.jsonl);batch-run 静态 import 它。它 import lib/gate-review、lib/ledger-chain、lib/write-checks
+  // 0.18.0:每批记一行(读各本台账汇成一行,落 .claude/.batch-rows.jsonl);batch-run 动态载入它(它坏了发车脚本照样起得来)。它 import lib/gate-review、lib/ledger-chain、lib/write-checks
   "scripts/batch-rows.mjs",
   "scripts/lib/alloc-prompt-id.mjs",
   "scripts/alloc-prompt-id-selftest.mjs",
