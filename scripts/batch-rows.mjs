@@ -16,6 +16,7 @@
 //      之间本会话的收尾算本批。同一轮里既结清一批又武装另一批的,那一段的收尾两批都不算(记成「两批共用的一轮」)。详见 intervalsOf。
 //   ③ 关账当时就算,不回头翻转录补。要读转录才有的数(方向复核),只在这一批**第一次**生成行时读;之后的版本原样沿用第一次的结果。
 //      读不懂转录就安静地填空。主尺不读转录:关账时已经算好存在结清行里。
+//      报警与申诉的「只是下界」核对(会话目录停在后来删掉的工作树里收尾过)同理,见 stopCheck;读不懂就标下界,不退回成精确数。
 //
 // 幂等与版本:同一批(批号 + 武装时刻)已有行、而算出来的内容摘要没变 ⇒ 不追加;变了 ⇒ 追加新版本(`version` +1,
 //   `supersedes` 写明取代的是哪一版),旧行不改不删。来源后来消失(临时目录被清、台账被删)导致某一节变空的,
@@ -63,6 +64,13 @@ export const EMPTY_CODES = {
   "transcript-absent": "会话转录不在",
   "no-attribution": "记录只对得上时间窗口,没有会话号或批号,不算进本批",
   "jobs-cleaned": "作业目录里早于本批的记录可能已被清掉",
+};
+/** 「只是下界」的原因码(partial[<节>]):值读到了一部分,真数可能更大。打表时这一格前面带 ≥。 */
+export const PARTIAL_CODES = {
+  "stops-elsewhere": "有几次收尾的工作目录在读不到的检出(用完删掉的工作树)里,那几次的报警和申诉读不到",
+  "blocked-mismatch": "转录里「收尾闸阻断」的次数比台账里读到的多",
+  "transcript-absent": "会话转录不在,核不了收尾都落在哪个检出",
+  "transcript-unparsed": "会话转录读不懂(内部格式变了?),核不了收尾都落在哪个检出",
 };
 
 /** 各节的来源(--explain 用;与 docs/batch-rows.md 同口径)。 */
@@ -502,6 +510,60 @@ function judgeFromState(st, empty) {
   return { dispatched: 1, entries: [{ at: null, finished: !!j.verdict, ...p, direction: j.verdict || p.direction, why: j.verdict ? undefined : cut(j.why, 120) }], source: "发车脚本运行状态", scope: "只数发车脚本自己拉的那一次;执行会话自己派的不在内" };
 }
 
+// ── 收尾落在哪个检出(转录核对)──────────────────────────────────────────────────
+/** 收尾钩子用相对路径起闸,进程目录是会话当时所在检出的根,报警台账和心跳都写进那个检出。会话目录停在一棵后来删掉的
+ *  工作树里时,那几次收尾的报警读不到。这里读武装会话转录里的收尾汇总(`stop_hook_summary`,带 cwd),看本批算进来的那些
+ *  收尾落在哪个检出。只在第一次生成行时读(转录是内部格式、默认 30 天清理),之后沿用。读不懂就安静地退到「只是下界」。 */
+function treeOf(cwd, W) {
+  const k = normPath(cwd);
+  if (!k) return null;
+  let best = null;
+  for (const co of W.cos.values()) if (k === co.key || k.startsWith(co.key + "/")) { if (!best || co.key.length > best.key.length) best = co; }
+  // 落在某个检出的 .claude/worktrees/<名> 下、而那棵工作树不在这次读得到的检出里 ⇒ 读不到
+  const m = /^(.*)\/\.claude\/worktrees\/([^/]+)/.exec(k);
+  if (m && !(best && best.key.length >= (m[1] + "/.claude/worktrees/" + m[2]).length)) return { readable: false, label: `worktree:${m[2]}` };
+  return best ? { readable: true, label: best.label } : { readable: false, label: path.basename(fwd(cwd)) || "?" };
+}
+function stopCheck(inst, W) {
+  const P = (code, why) => ({ code, why });
+  const dirs = W.transcriptDirs();
+  if (!dirs) return { partial: P("transcript-absent", "转录根目录(~/.claude/projects)读不了,核不了收尾都落在哪个检出") };
+  let blocked = 0, total = 0, bad = 0;
+  const elsewhere = new Map(), seen = new Set();
+  for (const sid of inst.sessions) {
+    const files = dirs.map((d) => path.join(d, `${sid}.jsonl`)).filter((p) => fs.existsSync(p));
+    if (!files.length) return { partial: P("transcript-absent", `会话 ${sid.slice(0, 8)} 的转录不在(官方缺省 30 天清理),核不了收尾都落在哪个检出`) };
+    for (const file of files) {
+      let text; try { text = fs.readFileSync(file, "utf8"); } catch { bad++; continue; }
+      for (const l of text.split("\n")) {
+        if (!l.includes("stop_hook_summary")) continue;
+        let o; try { o = JSON.parse(l); } catch { bad++; continue; }
+        if (!o || o.subtype !== "stop_hook_summary") continue;
+        total++;
+        const t = ms(o.timestamp);
+        if (!Number.isFinite(t)) { bad++; continue; }
+        if (classify(inst, sid, t, W) !== "in") continue;
+        if (typeof o.cwd !== "string" || !Array.isArray(o.hookInfos)) { bad++; continue; }
+        if (!o.hookInfos.some((h) => h && /hook-stop-closure/.test(String(h.command || "")))) continue;
+        const id = o.uuid || `${sid}|${o.timestamp}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const where = treeOf(o.cwd, W);
+        if (!where) { bad++; continue; }
+        if (!where.readable) elsewhere.set(where.label, (elsewhere.get(where.label) || 0) + 1);
+        if (arr(o.hookErrors).some((e) => /收尾闸阻断/.test(String(e)))) blocked++;
+      }
+    }
+  }
+  if (bad) return { partial: P("transcript-unparsed", `会话转录里有 ${bad} 处收尾汇总读不懂,核不了收尾都落在哪个检出`) };
+  if (!total) return { partial: P("transcript-unparsed", "会话转录里一条收尾汇总都没有(内部格式变了?),核不了收尾都落在哪个检出") };
+  if (elsewhere.size) {
+    const n = [...elsewhere.values()].reduce((x, y) => x + y, 0);
+    return { partial: P("stops-elsewhere", `有 ${n} 次收尾的工作目录在 ${[...elsewhere].map(([k, v]) => `${k}(${v} 次)`).join("、")},已不在,那几次的报警和申诉读不到`), blocked };
+  }
+  return { partial: null, blocked };
+}
+
 // ── 一行 ─────────────────────────────────────────────────────────────────────────────
 function count(rows, action) { return rows.filter((o) => o && o.action === action).length; }
 function computeRow(inst, W, now) {
@@ -547,6 +609,16 @@ function computeRow(inst, W, now) {
     empty["conditions.forcedOverChecks"] = why; empty["conditions.forceOverObligations"] = why;
   }
   const gate = { alerts: gateAlerts(inst, W, empty), fp: gateFp(inst, W, empty) };
+  // 交互批:核对本批的收尾是不是都落在读得到的检出(第一次生成行时读转录,之后沿用,见 mergeWithPrev)。
+  //   发车脚本的批不核:执行会话的目录就是本批工作树,清理前拍了快照
+  const partial = {};
+  if (!inst.batchRun && inst.sessions.size && (!inst.prevRow || !inst.prevRow.partial)) {
+    let sc;
+    try { sc = stopCheck(inst, W); } catch (e) { sc = { partial: { code: "transcript-unparsed", why: `读会话转录时出错(${String((e && e.message) || e).slice(0, 80)}),核不了收尾都落在哪个检出` } }; }
+    let p = sc.partial;
+    if (!p && gate.alerts && sc.blocked > gate.alerts.blockedFirings) p = { code: "blocked-mismatch", why: `转录里本批算进来的收尾有 ${sc.blocked} 次「收尾闸阻断」,台账里只读到 ${gate.alerts.blockedFirings} 次` };
+    if (p) { partial["gate.alerts"] = p; partial["gate.fp"] = p; }
+  }
   const review = { p: null, arrivals: reviewArrivals(inst, W, empty), codex: reviewCodex(inst, W, empty, now) };
   if (!cl) empty["review.p"] = E("not-closed", "批没结清,规则 P 的结论只在关账时记");
   else if (!cl.review || typeof cl.review !== "object") empty["review.p"] = E("field-later", "结清行里没有 review(0.17.0 之前的版本)");
@@ -560,7 +632,7 @@ function computeRow(inst, W, now) {
     judge = inst.prevRow ? null : judgeFromTranscripts(inst, W, empty);
   }
   empty.relax = E("no-source", "放宽了哪道检查、依据什么,现在没有任何台账记;只在会话正文里");
-  return { identity, instruction, conditions, gate, review, launch, judge, relax: null, empty };
+  return { identity, instruction, conditions, gate, review, launch, judge, relax: null, empty, partial: inst.batchRun || !inst.sessions.size || (inst.prevRow && inst.prevRow.partial) ? (inst.prevRow && inst.prevRow.partial) || {} : partial };
 }
 
 // ── 版本:沿用与摘要 ─────────────────────────────────────────────────────────────────
@@ -568,9 +640,10 @@ const getP = (o, p) => p.split(".").reduce((x, k) => (x && typeof x === "object"
 const setP = (o, p, v) => { const ks = p.split("."); const last = ks.pop(); let x = o; for (const k of ks) { if (!x[k] || typeof x[k] !== "object") x[k] = {}; x = x[k]; } x[last] = v; };
 /** 来源消失时沿用之前观测到的值的几节。 */
 const STICKY = ["gate.alerts", "gate.fp", "review.arrivals", "review.codex.attributed", "review.codex.windowOnly", "launch", "judge"];
-const BODY_KEYS = ["identity", "instruction", "conditions", "gate", "review", "launch", "judge", "relax", "empty"];
-/** 摘要只取空值的原因码,不取原因原文(原文里嵌着会变的时刻,临时目录每清一次就会白出一版)。 */
-const digestOf = (row) => sha(JSON.stringify(BODY_KEYS.map((k) => [k, k === "empty" ? Object.fromEntries(Object.entries(row.empty || {}).map(([p, e]) => [p, e && e.code])) : row[k] ?? null]))).slice(0, 16);
+const BODY_KEYS = ["identity", "instruction", "conditions", "gate", "review", "launch", "judge", "relax", "empty", "partial"];
+/** 摘要只取空值 / 下界的原因码,不取原因原文(原文里嵌着会变的时刻,临时目录每清一次就会白出一版)。 */
+const codesOf = (m) => Object.fromEntries(Object.entries(m || {}).map(([p, e]) => [p, e && e.code]));
+const digestOf = (row) => sha(JSON.stringify(BODY_KEYS.map((k) => [k, k === "empty" || k === "partial" ? codesOf(row[k]) : row[k] ?? null]))).slice(0, 16);
 function mergeWithPrev(fresh, prev) {
   const carried = { ...(prev && prev.carried && typeof prev.carried === "object" ? prev.carried : {}) };
   for (const k of Object.keys(carried)) if (getP(fresh, k) !== null && getP(fresh, k) !== undefined) delete carried[k];
@@ -721,6 +794,8 @@ export function recordRows({ dir = process.cwd(), snapshots = [], write = true, 
 const D = "—";
 const v = (x) => (x === null || x === undefined ? D : String(x));
 const dur = (t) => (Number.isFinite(t) ? (t >= 3600_000 ? `${(t / 3600_000).toFixed(1)}h` : `${Math.round(t / 60_000)}m`) : D);
+/** 这一格只是下界 ⇒ 打表时前面带 ≥。 */
+const lb = (r, p) => (r.partial && r.partial[p] ? "≥" : "");
 export function rowLine(r) {
   const c = r.conditions || {}, g = r.gate || {}, rv = r.review || {}, l = r.launch, j = r.judge;
   const vd = c.verdicts ? `${c.verdicts["达成"]}/${c.verdicts["未达成"]}/${c.verdicts["不适用"]}` : D;
@@ -729,10 +804,11 @@ export function rowLine(r) {
   const run = l ? `${l.status}·拉起${l.launches}·回修${l.repairs}${l.costUsd !== null ? `·$${l.costUsd}` : ""}` : "交互";
   const jd = j ? String(j.dispatched) : D;
   return [r.identity?.batch, v(r.identity?.outcome), String(r.identity?.endedAt || "").slice(5, 16).replace("T", " "), dur(r.identity?.durationMs), v(r.identity?.rearms),
-    v(r.instruction?.ruler?.count), `${v(c.n)}/${v(c.checks)}`, vd, g.alerts ? `${g.alerts.firings}/${g.alerts.blockedFirings}` : D, g.fp ? String(g.fp.claims) : D,
+    v(r.instruction?.ruler?.count), `${v(c.n)}/${v(c.checks)}`, vd, g.alerts ? `${lb(r, "gate.alerts")}${g.alerts.firings}/${g.alerts.blockedFirings}` : D, g.fp ? `${lb(r, "gate.fp")}${g.fp.claims}` : D,
     v(rv.p?.status), arv, cx, run, jd].join(" | ");
 }
 const HEAD = "批 | 结局 | 结束(UTC) | 历时 | 重武装 | 人说 | 条件/检查 | 裁决 达/未/不适 | 报警/阻断 | 申诉 | P | 到场 红/误/替 | codex | 发车 | 复核";
+const LEGEND = "「—」是空值、「≥」是只读到一部分的下界,原因都看 --explain <批号>";
 function explain(r) {
   const L = [`批 ${r.identity?.batch}(${r.key};第 ${r.version} 版${r.supersedes ? `,取代第 ${r.supersedes.version} 版` : ""};生成于 ${r.at},由 ${r.by})`];
   for (const [sec, srcTxt] of Object.entries(FIELD_SOURCES)) {
@@ -740,6 +816,7 @@ function explain(r) {
     const val = getP(r, sec);
     L.push(`值:${val === null || val === undefined ? "空" : JSON.stringify(val)}`);
     for (const [k, e] of Object.entries(r.empty || {})) if (k === sec || k.startsWith(sec + ".")) L.push(`空 ${k}:[${e.code}] ${e.why}`);
+    for (const [k, e] of Object.entries(r.partial || {})) if (k === sec || k.startsWith(sec + ".")) L.push(`只是下界 ${k}:[${e.code}] ${e.why}`);
     if (r.carried && r.carried[sec]) L.push(`沿用:来源后来读不到了,这一节沿用第 ${r.carried[sec]} 版观测到的值`);
     const u = val && typeof val === "object" ? val.uncertain : null;
     if (u) L.push(`拿不准、没算进本批:${Object.entries(u).map(([k, n]) => `${{ otherSession: "窗口内别的会话", sharedTurn: "两批共用的一轮", noAlert: "没指向任何报警" }[k] || k} ${n} 条`).join(",")}`);
@@ -892,6 +969,29 @@ ${T(5, 30)} CLEAN dur=1ms
     t("申诉指向本会话的报警,但同一段时间别的会话也报过同一条规则 ⇒ 不算,记进 uncertain", [kz.gate.fp.claims, kz.gate.fp.uncertain.otherSession], [0, 1]);
     t("转录里有读不懂的子代理记录 ⇒ 方向复核整格空(不写成派了 0 次)", [kx.judge, kx.empty.judge?.code], [null, "transcript-absent"]);
 
+    // ③c 收尾落在读不到的检出:转录里的收尾汇总带 cwd
+    const EV = mkRepo("elsewhere");
+    const S3 = "sess-cccc-0006";
+    W2(EV, ".claude/.batch-goal.jsonl", [arm("E1", T(1), T(1)), clear("E1", T(1, 50), T(1)), arm("E2", T(3), T(3)), clear("E2", T(4), T(3)),
+      arm("E3", T(5), T(5)), clear("E3", T(6), T(5)), arm("E4", T(7), T(7), { armedBy: S3 }), clear("E4", T(8), T(7))]);
+    W2(EV, ".claude/.gate-heartbeat.log", [T(0, 5), T(2), T(4, 30), T(6, 30), T(8, 30)].map((x) => `${x} CLEAN dur=1ms`).join("\n") + "\n");
+    W2(EV, ".claude/.gate-alerts.jsonl", [{ ts: T(0, 30), ids: ["G"], blocked: [], sid: S1, at: 1 },
+      { ts: T(1, 20), ids: ["K"], blocked: ["K"], sid: S1, at: 2 }, { ts: T(3, 20), ids: ["P"], blocked: [], sid: S1, at: 3 }, { ts: T(5, 10), ids: ["P"], blocked: [], sid: S1, at: 4 },
+      { ts: T(7, 10), ids: ["P"], blocked: [], sid: S3, at: 1 }]);
+    W2(EV, ".claude/.gate-fp-ledger.jsonl", [{ ts: T(0, 1), kind: "fp_audit", ref: "zz", verdict: "判不出" }]);
+    const ep = J(home, ".claude", "projects", String(path.resolve(repoInfo(EV).main)).replace(/[^A-Za-z0-9]/g, "-"));
+    const sum = (ts, cwd, blk, extra = {}) => ({ type: "system", subtype: "stop_hook_summary", timestamp: ts, cwd, uuid: `u-${ts}`, hookInfos: [{ command: "node --no-warnings scripts/hook-stop-closure.mjs" }], hookErrors: blk ? ["收尾闸阻断 1 项: [K]"] : [], ...extra });
+    W2(ep, `${S1}.jsonl`, [{ type: "user", timestamp: T(0, 59) }, sum(T(1, 20), EV, true), sum(T(3, 20), EV, false), sum(T(3, 40), J(EV, ".claude", "worktrees", "gone"), true), sum(T(5, 10), EV, true)]);
+    W2(ep, `${S3}.jsonl`, [sum(T(7, 10), EV, false, { cwd: undefined }), "{\"subtype\":\"stop_hook_summary\",半截"]);
+    const re = run(EV);
+    const e1 = byBatch(re, "E1"), e2 = byBatch(re, "E2"), e3 = byBatch(re, "E3"), e4 = byBatch(re, "E4");
+    t("收尾全在读得到的检出、转录对得上 ⇒ 照旧给精确数(没有下界标记)", [e1.gate.alerts.firings, e1.gate.alerts.blockedFirings, e1.partial, rowLine(e1).includes("≥")], [1, 0 + 1, {}, false]);
+    t("转录里有一次收尾的工作目录在不在场的工作树 ⇒ 报警与申诉标成下界、写明在哪棵树,打表带 ≥", [e2.gate.alerts.firings, e2.partial["gate.alerts"]?.code, e2.partial["gate.fp"]?.code, /worktree:gone/.test(e2.partial["gate.alerts"]?.why || ""), rowLine(e2).includes("≥1/0")], [1, "stops-elsewhere", "stops-elsewhere", true, true]);
+    t("转录里「收尾闸阻断」比台账读到的多 ⇒ 下界(blocked-mismatch)", [e3.gate.alerts.blockedFirings, e3.partial["gate.alerts"]?.code], [0, "blocked-mismatch"]);
+    t("转录读不懂(收尾汇总缺 cwd、半截行)⇒ 不崩、下界(transcript-unparsed),不退回成光秃秃的数", [e4.gate.alerts.firings, e4.partial["gate.alerts"]?.code, rowLine(e4).includes("≥")], [1, "transcript-unparsed", true]);
+    t("转录不在 ⇒ 下界(transcript-absent)", [byBatch(rc, "C2").partial["gate.alerts"]?.code, rowLine(byBatch(rc, "C2")).includes("≥1/1")], ["transcript-absent", true]);
+    t("下界的判定只在第一次生成行时做:转录删了再跑 ⇒ 沿用、不出新版本", (() => { fs.rmSync(ep, { recursive: true }); const r2 = run(EV); return [r2.appended.length, byBatch(r2, "E1").partial]; })(), [0, {}]);
+
     // ④ 发车脚本发的批(工作树已删:镜像 + 快照 + 运行状态)
     const R = mkRepo("runner");
     const wt = J(R, ".claude", "worktrees", "batch-R1");
@@ -918,6 +1018,7 @@ ${T(5, 30)} CLEAN dur=1ms
     t("发车脚本的批:工作树快照里的报警按执行会话归属;主尺量不出 ⇒ 空、原因 unmeasured;成果数取快照里的台账", [rr.gate.alerts?.firings, rr.instruction.ruler, rr.empty["instruction.ruler"]?.code, rr.conditions.outcomes, rr.conditions.forcedOverChecks], [1, null, "unmeasured", 1, 0]);
 
     t("发车脚本的批:新建工作树的台账不要求早于武装;申诉记在快照里 ⇒ 盲审结论空、原因 ledger-absent(不写成「未审」)", [rr.gate.fp?.claims, rr.gate.fp?.audit, rr.empty["gate.fp.audit"]?.code, rr.judge.scope ? true : false], [1, null, "ledger-absent", true]);
+    t("发车脚本的批不核会话转录(执行会话的目录就是本批工作树,走快照):没有下界标记", [rr.partial], [{}]);
     // ⑤ 发车脚本停下的批(工作树还在,没有结清行)
     const wt2 = J(R, ".claude", "worktrees", "batch-R2");
     W2(R, ".claude/.batch-goal.worktrees.jsonl", fs.readFileSync(J(R, ".claude/.batch-goal.worktrees.jsonl"), "utf8") + jl([{ at: T(7), action: "arm", batch: "R2", conditions: ["甲"], checks: [], armedAt: T(7), armedBy: "sess-exec-0005", checkout: wt2, worktree: "batch-R2" }]));
@@ -971,7 +1072,7 @@ if (path.resolve(process.argv[1] || "") === path.resolve(SELF)) {
     const rs = only ? pick(only) : res.rows;
     console.log(HEAD);
     for (const r of rs) console.log(rowLine(r));
-    console.error(`${rs.length} 行;本次新写 ${res.appended.length} 行 → ${res.file}(${argv.includes("--no-write") ? "--no-write,没落盘" : "已落盘"})。「—」是空值,原因看 --explain <批号>`);
+    console.error(`${rs.length} 行;本次新写 ${res.appended.length} 行 → ${res.file}(${argv.includes("--no-write") ? "--no-write,没落盘" : "已落盘"})。${LEGEND}`);
   }
   process.exit(0);
 }
