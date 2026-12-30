@@ -21,6 +21,9 @@
 //   sessionId worktree branch handoff ruler pushed notes triage settingSources finalMessage)。进度信息一律写 stderr。
 //   (批 318)关账或停下时把最后一次拉起的最后一条助手消息原样存进 `<批号>-final.md`,结果行的 finalMessage 是它的路径。
 //   (批 316)每次拉起数流式输出里的 permission_denied 事件,记进拉起记录的 denied;有就进回修提示、交接、notes——只是信息,不改判定。
+//   (0.18.0)每次拉起把 result 里的原生字段(total_cost_usd、num_turns、duration_ms、duration_api_ms、modelUsage、permission_denials 的条数)
+//   原样存进拉起记录的 native;关账或停下之后调 scripts/batch-rows.mjs 记「一批一行」(落主检出 .claude/.batch-rows.jsonl,stderr 打一行)。
+//   工作树在清理时会被删,所以关账那条路在清理之前先给工作树的运行时台账拍个快照交给它。记不成只出声,不改退出码与结果行。
 //
 // 分流(批 309,判词见 batch-triage.mjs):发车前检查的最后一步。
 //   给了 --route ⇒ 照它(source caller),不筛规则、不调模型——规则误判时的出路;
@@ -64,6 +67,7 @@ import { fileURLToPath } from "node:url";
 import { findBash, normCheckout, parseArm } from "./batch-goal.mjs";
 import { JOB_ROOT as CODEX_JOB_ROOT, isPlaceholder } from "./codex-run.mjs";
 import { readInstallConfig, installNames, INSTALL_CONFIG_FILE } from "./lib/install-config.mjs";
+import { recordRows, snapshotCheckout, rowLine } from "./batch-rows.mjs";
 // 批 317:执行提示、回修提示、方向复核输入的第一行——收尾闸 ND 靠它(加上无头来源标记)认出「这是发车脚本拼的,不是人在问」;定义在闸那边
 import { BATCH_RUN_PROMPT_HEAD } from "./lib/gate-ctx.mjs";
 import { createWatch, SAME_ERROR_LIMIT } from "./batch-watch.mjs";
@@ -696,9 +700,10 @@ async function launch(C, prompt, resume) {
   else note(C, `第 ${k} 次拉起没有花费读数(按 0 计)`);
   if (r.killStuck) note(C, `第 ${k} 次拉起的执行会话杀不掉或迟迟不退(pid ${r.killStuck}),发车脚本没有再等它:请手工确认这个进程已经不在,再接着干`);
   const denied = summarizeDenials(r.denials);
+  const native = nativeOf(r.result);   // 0.18.0:原生字段原样存,不自己算(续接时 total_cost_usd 是会话累计值)
   if (denied.count) say(`第 ${k} 次拉起里有 ${denied.count} 次工具调用被权限检查拒掉(${toolsText(denied.tools)};钩子改了入参 ${denied.hookRewrite} 次)`);
   C.launches.push({ k, kind: resume ? "repair" : "exec", cls: c.cls, exitCode: r.code, subtype: r.result?.subtype ?? null, isError: r.result?.is_error ?? null,
-    turns: r.result?.num_turns ?? null, costUsd: costKnown ? round4(cost) : null, ms: r.ms, log: fwd(log), watch: r.watch || null, denied, ...(r.spawnError ? { spawnError: r.spawnError } : {}) });
+    turns: r.result?.num_turns ?? null, costUsd: costKnown ? round4(cost) : null, ms: r.ms, log: fwd(log), watch: r.watch || null, denied, native, ...(r.spawnError ? { spawnError: r.spawnError } : {}) });
   C.lastResultText = String(r.result?.result ?? "");
   C.lastFinalText = finalTextOf(r.texts, r.result?.result);   // 批 318:只给 <批号>-final.md 用,验收不读它
   R.rounds = C.launches.length; R.costUsd = round4(C.spent);
@@ -707,6 +712,15 @@ async function launch(C, prompt, resume) {
   return c;
 }
 
+/** 0.18.0:无头运行 result 事件里的原生字段(官方给的,不自己算)。permission_denials 只存条数(数组里带工具入参,可能很长)。没有 result ⇒ null。 */
+export function nativeOf(res) {
+  if (!res || typeof res !== "object") return null;
+  const out = {};
+  for (const k of ["total_cost_usd", "num_turns", "duration_ms", "duration_api_ms"]) if (Number.isFinite(res[k])) out[k] = res[k];
+  if (res.modelUsage && typeof res.modelUsage === "object" && !Array.isArray(res.modelUsage)) out.modelUsage = res.modelUsage;
+  if (Array.isArray(res.permission_denials)) out.permissionDenials = res.permission_denials.length;
+  return out;
+}
 function readArmedAt(wt) {
   try { const g = JSON.parse(fs.readFileSync(path.join(wt, ".claude", ".batch-goal.json"), "utf8")); return typeof g.armedAt === "string" ? g.armedAt : null; } catch { return null; }
 }
@@ -1004,6 +1018,21 @@ function appendRun(C) {
   try { fs.mkdirSync(C.runDir, { recursive: true }); fs.appendFileSync(path.join(C.runDir, "runs.jsonl"), JSON.stringify(row) + "\n", "utf8"); }
   catch (e) { say(`runs.jsonl 写不进去(${e.code || e.message})`); }
 }
+/** 0.18.0:记「一批一行」(scripts/batch-rows.mjs;顺手补齐台账里已结清还没有行的批)。只出声,任何失败都不改退出码与结果行。 */
+function recordRow(C) {
+  if (!C.root || !C.o || !C.o.batch) return;
+  try {
+    const snaps = [];
+    const snap = C.wtSnap || (C.wt && fs.existsSync(C.wt) ? snapshotCheckout(C.wt) : null);
+    if (snap) snaps.push(snap);
+    const res = recordRows({ dir: C.root, snapshots: snaps, jobsDir: process.env.BATCH_RUN_CODEX_JOB_ROOT || CODEX_JOB_ROOT, by: "batch-run" });
+    for (const e of res.errors) say(`一批一行:${e}`);
+    const row = res.rows.filter((r) => r.identity && r.identity.batch === C.o.batch && r.identity.batchRun).pop();
+    if (!row) { say(`一批一行:台账里没找到批 ${C.o.batch} 可记的行(没开成批,或镜像行没写进主检出)`); return; }
+    const fresh = res.appended.includes(row);
+    say(`一批一行(${fresh ? `第 ${row.version} 版,已落盘` : "与已有的一行相同,没再写"} ${res.file}):${rowLine(row)}`);
+  } catch (e) { say(`一批一行没记成(${String((e && e.message) || e).slice(0, 200)}),不影响本批`); }
+}
 function finish(C, status, exitCode) {
   keepFinal(C);
   // 批 316:被权限检查拒掉的次数在 notes 里带一句(放在交接写完之后:交接的「卡在哪」已有自己的那一行,不重复)
@@ -1012,6 +1041,7 @@ function finish(C, status, exitCode) {
   C.R.status = status;
   saveState(C);
   appendRun(C);
+  recordRow(C);
   emitResult(C.R);
   return exitCode;
 }
@@ -1055,6 +1085,7 @@ async function drive(C) {
     if (acc.pass) {
       const cl = await closeOut(C, acc);
       if (cl.closed) {
+        try { if (C.merged) C.wtSnap = snapshotCheckout(C.wt); } catch { C.wtSnap = null; }   // 0.18.0:清理会删工作树,先把它的运行时台账读下来给「一批一行」
         await cleanup(C);
         R.stage = "done"; R.reasonCode = "closed"; R.reason = "验收全过,已关账";
         return finish(C, "closed", 0);
@@ -1188,7 +1219,7 @@ if (step.result !== null) {
   // 与真 CLI 同形:续接(--resume)时 total_cost_usd 报的是这个会话的累计值(剧本里的 cost 是每一步自己的花费)
   const own = (st) => (st && st.result === null ? 0 : (st && st.result && st.result.cost) ?? 0.01);
   const before = kind === "exec" && argv.includes("--resume") ? (plan.steps || []).slice(0, idx).reduce((s, st) => s + own(st), 0) : 0;
-  lines.push(JSON.stringify({ type: "result", subtype: r.subtype ?? "success", is_error: r.is_error ?? false, result: r.text ?? "", total_cost_usd: before + (r.cost ?? 0.01), num_turns: 3, session_id: sid }));
+  lines.push(JSON.stringify({ type: "result", subtype: r.subtype ?? "success", is_error: r.is_error ?? false, result: r.text ?? "", total_cost_usd: before + (r.cost ?? 0.01), num_turns: 3, duration_ms: 1200, duration_api_ms: 900, modelUsage: { "fake-model": { costUSD: r.cost ?? 0.01 } }, permission_denials: [], session_id: sid }));
 }
 process.stdout.write(lines.join("\n") + "\n");
 process.exit(step.code ?? 0);
@@ -1474,7 +1505,11 @@ async function selfTestE2E(t, tmp) {
     t("① 提示词走 stdin(含原话与 batch-goal 绝对路径);执行会话环境里的会话号 = 执行会话号", [r.exec[0]?.stdin.includes("自测指令 t1:照剧本做"), r.exec[0]?.stdin.includes(BG_FWD), r.exec[0]?.env.sid === r.res.sessionId], [true, true, true]);
     let mir = []; try { mir = fs.readFileSync(J(A, ".claude", ".batch-goal.worktrees.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((o) => o.batch === "t1"); } catch { mir = []; }
     const arm = mir.find((o) => o.action === "arm");
-    t("① 批在工作树里由执行会话武装(armedBy = 执行会话号;指令会话 = 发车方会话号),并有 clear 行", [arm?.armedBy === r.res.sessionId, arm?.instruction?.sid, arm?.caps?.usd, mir.some((o) => o.action === "clear")], [true, LAUNCHER, 20, true]); }
+    t("① 批在工作树里由执行会话武装(armedBy = 执行会话号;指令会话 = 发车方会话号),并有 clear 行", [arm?.armedBy === r.res.sessionId, arm?.instruction?.sid, arm?.caps?.usd, mir.some((o) => o.action === "clear")], [true, LAUNCHER, 20, true]);
+    let br = []; try { br = fs.readFileSync(J(A, ".claude", ".batch-rows.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((o) => o.kind === "batch-row" && o.identity?.batch === "t1"); } catch { br = []; }
+    t("0.18.0 关账后记一批一行(主检出 .batch-rows.jsonl;发车一节取运行状态、原生字段取 result);拉起记录带 native;stderr 打那一行",
+      [br.length, br[0]?.identity.outcome, br[0]?.identity.batchRun, br[0]?.launch?.launches, br[0]?.launch?.turns, br[0]?.launch?.modelsUsed, br[0]?.launch?.durationApiMs, st.rounds?.[0]?.native?.duration_ms, /一批一行\(第 1 版,已落盘/.test(r.stderr)],
+      [1, "closed", true, 1, [3], ["fake-model"], [900], 1200, true]); }
 
   // ② 首轮检查不过 ⇒ 回修一轮过(同一次运行兼测 ⑧ 的前一半:执行期间基分支前进、不冲突 ⇒ rebase 后关账)
   { const r = run("t2", argsFor("t2"), { steps: [{ actions: [W("other2.txt"), CM, { main: "main2.txt" }], result: ok() }, { actions: [W("t2.txt"), CM], result: ok() }] });
@@ -1489,6 +1524,10 @@ async function selfTestE2E(t, tmp) {
     const h = r.res.handoff ? (() => { try { return fs.readFileSync(r.res.handoff, "utf8"); } catch { return ""; } })() : "";
     t("③ 三轮回修仍不过 ⇒ 停:退出 10、恰好拉起 4 次、原因 repair-exhausted", [r.code, r.res.status, r.exec.length, r.res.reasonCode], [10, "stopped", 4, "repair-exhausted"]);
     t("③ 交接文件在且含「卡在哪」;工作树与分支都在;批仍未结清", [h.includes("卡在哪(发车脚本写)"), h.includes("claude --resume"), fs.existsSync(wtOf("t3")), branchExists("t3"), st.batch, st.cleared === true], [true, true, true, true, "t3", false]);
+    let br3 = []; try { br3 = fs.readFileSync(J(A, ".claude", ".batch-rows.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((o) => o.kind === "batch-row" && o.identity?.batch === "t3"); } catch { br3 = []; }
+    t("0.18.0 停下的批也记一批一行(结局 stopped、停因、拉起 4 次、方向复核派过 1 次;主尺与 P 空并写原因 not-closed)",
+      [br3.length, br3[0]?.identity.outcome, br3[0]?.launch?.reasonCode, br3[0]?.launch?.launches, br3[0]?.judge?.dispatched, br3[0]?.empty?.["instruction.ruler"]?.code, br3[0]?.empty?.["review.p"]?.code],
+      [1, "stopped", "repair-exhausted", 4, 1, "not-closed", "not-closed"]);
     const order = r.calls.map((c) => c.kind).join(",");
     t("⑦ 方向复核:第二次验收不过时拉一次(--agent _direction-judge --model opus,stdin 含原话);读不出 ⇒ 记一行、照常回修",
       [order, valAfter(r.judge[0]?.argv || [], "--agent"), valAfter(r.judge[0]?.argv || [], "--model"), r.judge[0]?.stdin.includes("自测指令 t3:照剧本做"), r.judge[0]?.env.sid, r.res.notes.some((n) => /方向复核判不了/.test(n))],
